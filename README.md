@@ -58,32 +58,38 @@ Die Entwicklungsumgebung ist als DevContainer versioniert – siehe
 | [RELEASE.md](RELEASE.md) | Release-Prozess: wann, wer, wie, Versionsschema |
 | [CHANGELOG.md](CHANGELOG.md) | Änderungen pro Release |
 | [docs/webkonsole.md](docs/webkonsole.md) | Web-Konsole: Werkzeugwahl, Sicherheit, Versionsabfrage, lokaler Betrieb |
-| [docs/deployment.md](docs/deployment.md) | Infrastruktur, Deployment, Secrets-Konzept, Promotion-Strategie |
+| [docs/environments.md](docs/environments.md) | Umgebungskonzept dev/staging/prod, Terraform-Aufbau, Szenarien |
+| [docs/deployment.md](docs/deployment.md) | Infrastruktur, Deployment, Secrets pro Umgebung, Promotion, Hotfix-Anleitung |
 | [doc/TESTKONZEPT.md](doc/TESTKONZEPT.md) | Teststrategie |
 | [doc/TESTS.md](doc/TESTS.md) | Testfall-Dokumentation |
 
 ## Cloud: Infrastruktur und Deployment
 
-Die Infrastruktur (EC2 mit Web-Konsole, Elastic IP, S3-Buckets) ist in
-[`infra/`](infra/) mit **Terraform** beschrieben und wird lokal ausgerollt:
+Es gibt **zwei** Cloud-Umgebungen, aus **einer** Beschreibung: die Ressourcen
+stehen genau einmal in [`infra/modules/tictactest/`](infra/modules/tictactest/),
+und [`infra/envs/staging/`](infra/envs/staging/) bzw.
+[`infra/envs/prod/`](infra/envs/prod/) instanzieren sie mit eigenem State.
+`dev` läuft lokal im Devcontainer.
 
 ```bash
-cd infra
+cd infra/envs/staging            # oder infra/envs/prod
 cp terraform.tfvars.example terraform.tfvars
 terraform init && terraform plan && terraform apply
-cd .. && ops/sync-github-env.sh   # Outputs → GitHub Variables + Link oben
+ops/sync-github-env.sh staging   # Outputs → GitHub Environment
 ```
 
-Die Applikation wird davon **getrennt** deployt: Ein Release-Tag `v*` deployt
-automatisch nur, was sich seit dem letzten Release geändert hat – ohne
-`terraform apply` und ohne die Instanz neu zu erstellen. Eine bereits
-veröffentlichte Version lässt sich gezielt erneut deployen:
+Die Applikation wird davon **getrennt** deployt. Ein Release-Tag `v*` landet
+automatisch auf **staging**; nach **prod** kommt nur, was die Gates aus dem
+Testkonzept bestanden hat und von einer Person freigegeben wurde – mit genau
+denselben Artefakten, ohne Neubau:
 
 ```bash
-gh workflow run deploy.yaml -f version=1.2.0
+gh workflow run promote.yaml --ref v1.3.0        # Gates, dann Freigabe
+gh workflow run deploy.yaml -f environment=staging -f version=1.2.0   # Rollback
 ```
 
-Alles dazu – Secrets-Konzept, Ablauf, Rollback, Reflexion – in
+Welche Umgebung wofür da ist: [docs/environments.md](docs/environments.md).
+Ablauf, Secrets-Konzept, Hotfix-Anleitung und Rollback:
 [docs/deployment.md](docs/deployment.md).
 
 

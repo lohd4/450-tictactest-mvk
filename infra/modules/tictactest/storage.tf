@@ -16,8 +16,13 @@
 
 resource "aws_s3_bucket" "artifacts" {
   # S3 bucket names are globally unique, so never a fixed name.
-  bucket_prefix = "${var.project_name}-artifacts-"
-  force_destroy = true # lab environment: terraform destroy should not get stuck
+  bucket_prefix = "${local.bucket_prefix}-artifacts-"
+
+  # staging: true, so a destroy/rebuild cycle does not get stuck on leftover
+  # objects - staging exists to be thrown away. prod: false, so destroying a
+  # bucket that still holds released artefacts fails loudly instead of deleting
+  # the only copy of what production is running.
+  force_destroy = !var.deletion_protection
 }
 
 resource "aws_s3_bucket_public_access_block" "artifacts" {
@@ -39,8 +44,21 @@ resource "aws_s3_bucket_versioning" "artifacts" {
 # --- frontend bucket (public static website) --------------------------------
 
 resource "aws_s3_bucket" "frontend" {
-  bucket_prefix = "${var.project_name}-frontend-"
-  force_destroy = true
+  bucket_prefix = "${local.bucket_prefix}-frontend-"
+  force_destroy = !var.deletion_protection
+}
+
+# Only on prod: keep every previous version of every object, so a frontend file
+# that a bad deployment overwrote or that `aws s3 sync --delete` removed can be
+# restored without a redeploy. staging does not need it - the fix there is to
+# deploy again.
+resource "aws_s3_bucket_versioning" "frontend" {
+  count = var.frontend_versioning ? 1 : 0
+
+  bucket = aws_s3_bucket.frontend.id
+  versioning_configuration {
+    status = "Enabled"
+  }
 }
 
 resource "aws_s3_bucket_website_configuration" "frontend" {
@@ -100,11 +118,19 @@ resource "aws_s3_object" "frontend_config" {
   content_type  = "application/javascript"
   cache_control = "no-store"
 
+  # The environment marker travels with the CONFIGURATION, not with the release
+  # archive. That is what makes the "STAGING" banner a property of the
+  # environment instead of a property of the build: the exact same frontend zip
+  # shows the banner on staging and no banner on prod, which is the only way a
+  # promotion can be a bit-for-bit copy of what was accepted.
   content = <<-EOT
     /* Written by Terraform - do not edit, do not ship in the release archive. */
     window.TICTACTEST_CONFIG = {
       consoleUrl: 'http://${aws_eip.console.public_ip}/',
-      versionUrl: 'http://${aws_eip.console.public_ip}/version'
+      versionUrl: 'http://${aws_eip.console.public_ip}/version',
+      envUrl: 'http://${aws_eip.console.public_ip}/env',
+      environment: '${var.environment}',
+      showEnvironmentBanner: ${local.show_environment_banner}
     };
   EOT
 

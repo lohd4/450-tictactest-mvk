@@ -20,6 +20,20 @@
 	var terminal = document.getElementById('terminal');
 	var errorBox = document.getElementById('console-error');
 	var restartButton = document.getElementById('restart');
+	var envBanner = document.getElementById('env-banner');
+
+	// --- which environment is this? ------------------------------------------
+	// The answer comes from config.js, i.e. from the INFRASTRUCTURE, never from
+	// the release archive. That is what lets the identical frontend zip show
+	// "STAGING" on staging and nothing on prod - a promotion stays a bit-for-bit
+	// copy of the artefact that was accepted.
+	if (config.showEnvironmentBanner && config.environment) {
+		envBanner.textContent = config.environment.toUpperCase() +
+				' – Testumgebung, keine echten Partien';
+		envBanner.dataset.environment = config.environment;
+		envBanner.hidden = false;
+		document.title = '[' + config.environment.toUpperCase() + '] ' + document.title;
+	}
 
 	function showError(message) {
 		errorBox.textContent = message;

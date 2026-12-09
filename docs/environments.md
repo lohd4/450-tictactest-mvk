@@ -13,6 +13,17 @@ Web-Konsole selbst, [RELEASE.md](../RELEASE.md) den Release-Prozess.
 > (Szenarien A–D) sind ausgefüllt. Teil 1 (Diskussion), die
 > Gleich/verschieden-Analyse unter der Matrix und Teil 4 (verbindlicher
 > Ablauf) folgen.
+>
+> **Angebaut:** [Auftrag 324-2 – Aus einer Umgebung werden zwei](#auftrag-324-2--aus-einer-umgebung-werden-zwei)
+> am Ende dieses Dokuments (Ansatzwahl, State-Migration, prod, Unterschiede).
+> Die Pipeline dazu – Promotion, Gates, Hotfix – steht in
+> [docs/deployment.md](deployment.md).
+>
+> **Zur Status-Spalte der Matrix:** sie beschreibt den Stand von Auftrag 324-1.
+> Mehrere 🧩 sind seither umgesetzt; was genau, steht in der Tabelle unter
+> [Teil 5 – Unterschiede zwischen staging und prod](#teil-5--unterschiede-zwischen-staging-und-prod)
+> und in der Gate-Tabelle des Testkonzepts (§5.7). Die Matrix selbst bleibt als
+> Momentaufnahme von 324-1 stehen, damit der Fortschritt sichtbar bleibt.
 
 ---
 
@@ -535,3 +546,283 @@ Für TicTacTest heute ist das alles gegenstandslos: der Spielstand lebt im
 Prozess und ist mit der Partie vorbei. Genau deshalb ist ein Rollback hier
 *wirklich* der billige, sichere Weg – eine Eigenschaft der Anwendung, nicht des
 Deployments. Sobald es eine Rangliste gibt, gilt dieser Abschnitt.
+
+---
+
+# Auftrag 324-2 – Aus einer Umgebung werden zwei
+
+Teil 1 bis 3 von Auftrag 324-2. Das Umgebungskonzept oben sagt, *welche*
+Umgebungen es gibt und wie sie sich unterscheiden sollen; dieser Abschnitt sagt,
+*wie* die Konfiguration das umsetzt.
+
+> **Werkzeug:** Das Projekt verwendet **Terraform**, nicht OpenTofu. Die
+> Kommandos im Auftrag (`tofu plan`, `tofu state mv`, …) heissen hier überall
+> `terraform plan`, `terraform state mv` und so weiter – identische Semantik,
+> identische Dateiformate.
+
+## Teil 1 – Ansatz wählen
+
+### Die drei Kandidaten
+
+| | Wie es aussieht | State |
+| --- | --- | --- |
+| **A – Modul + ein Verzeichnis pro Umgebung** | `infra/modules/tictactest/` beschreibt die Ressourcen, `infra/envs/staging/` und `infra/envs/prod/` instanzieren sie | eine State-Datei **pro Verzeichnis** |
+| **B – Ein Root-Modul + `.tfvars` pro Umgebung** | `infra/*.tf` wie bisher, dazu `staging.tfvars` und `prod.tfvars`, aufgerufen mit `-var-file=` | **eine** State-Datei, sofern man nichts weiter tut |
+| **C – Workspaces** | derselbe Code, `terraform workspace new prod` | eine State-Datei pro Workspace, von Terraform verwaltet |
+
+### Die beiden Fragen aus dem Auftrag
+
+**Was passiert bei einem versehentlichen `destroy` in der falschen Umgebung?**
+
+| | Was schiefgehen kann |
+| --- | --- |
+| **A** | Man muss sich in `infra/envs/prod/` befinden bzw. `-chdir=infra/envs/prod` schreiben, um prod zu zerstören. Der Pfad steht im Kommando und im Shell-Prompt. Ein `terraform destroy` in `envs/staging` **kann** prod nicht anfassen: der prod-State wird dabei nie geladen. Die Verwechslung ist nicht unmöglich, aber sie ist **sichtbar**. |
+| **B** | Das gefährlichste. `terraform destroy` ohne `-var-file` ist ein gültiges Kommando – es nimmt die Defaults und arbeitet auf dem *einen* State. Ein vergessenes Flag ist kein Fehler, den Terraform melden kann, weil nichts daran syntaktisch falsch ist. Bei gemeinsamem State zerstört ein einziger Lauf ausserdem beide Umgebungen. |
+| **C** | Dazwischen, aber tückisch: der aktive Workspace ist **unsichtbarer Zustand in der Shell**. Ein `terraform workspace select prod` von gestern wirkt heute noch. Das Kommando `terraform destroy` sieht in beiden Umgebungen zeichengleich aus – der Unterschied steckt in einer Datei unter `.terraform/`. Genau die Art Unterschied, den man beim Debuggen um 23 Uhr nicht bemerkt. |
+
+**Wie aufwendig ist die Übernahme der bestehenden Umgebung (Teil 2)?**
+
+| | Aufwand |
+| --- | --- |
+| **A** | State-Datei einmal verschieben, 15 `moved`-Blöcke schreiben (die Adressen bekommen ein `module.tictactest.`-Präfix). Die Blöcke stehen im Repository und werden im Pull Request mitreviewt. |
+| **B** | Am wenigsten Arbeit – die Adressen ändern sich nicht. Dafür muss man den State nachträglich trennen, sonst liegen beide Umgebungen in einer Datei und das Isolationsziel ist verfehlt. Diese Trennung ist genau die Arbeit, die man hier gespart hat, nur später und unter Zeitdruck. |
+| **C** | `terraform workspace new staging` legt einen **leeren** State an. Die bestehenden Ressourcen liegen im `default`-Workspace und müssen mit `state mv`/`state push` umgezogen werden – von Hand, ohne Spur im Repository. |
+
+### Entscheid: Ansatz A
+
+Drei Gründe, in dieser Reihenfolge:
+
+1. **Die Umgebung steht im Pfad.** Bei B und C entscheidet ein Flag oder
+   unsichtbarer Shell-Zustand darüber, welche Umgebung ein Kommando trifft. Bei
+   A entscheidet das Verzeichnis. Für einen Auftrag, dessen erklärtes Ziel
+   *Isolation* ist, darf die Isolation nicht an einem Flag hängen, das man
+   vergessen kann.
+2. **Unterschiede sind lesbar.** `infra/envs/prod/main.tf` ist zwanzig Zeilen
+   lang, und diese zwanzig Zeilen *sind* der vollständige Unterschied zu
+   staging. Bei Workspaces verteilen sich Unterschiede über
+   `terraform.workspace == "prod" ? … : …`-Ausdrücke quer durch die
+   Konfiguration.
+3. **Es ist der Ansatz, den HashiCorp für getrennte Umgebungen empfiehlt.**
+   Workspaces sind für *mehrere Instanzen derselben Umgebung* gedacht (ein
+   Feature-Branch, ein Kunde), nicht für staging/prod mit unterschiedlichen
+   Schutzregeln.
+
+**Was A kostet, ehrlich benannt:** etwas Zeremonie. Eine neue Variable muss an
+drei Stellen eingetragen werden (Modul, `envs/staging`, `envs/prod`), und jede
+Umgebung hat ihr eigenes `.terraform/`-Verzeichnis und ihre eigene Lock-Datei.
+Das ist der Preis für die Lesbarkeit, und er ist akzeptiert.
+
+### Warum der State lokal bleibt
+
+Ein Remote-Backend (S3 + DynamoDB) wäre für ein Team die richtige Antwort:
+gemeinsamer State, Locking, kein „wer hat die aktuelle Datei?". Hier nicht:
+
+- Das Learner Lab hat keinen langlebigen Bucket, der das überdauern würde – er
+  müsste selbst von Terraform verwaltet werden (Henne/Ei).
+- Die Lab-Credentials laufen nach wenigen Stunden ab. Ein Backend, das beim
+  `init` nicht erreichbar ist, blockiert jede Arbeit, auch die rein lokale.
+- Es gibt genau eine Person, die `apply` ausführt. Das Problem, das ein
+  Remote-Backend löst, existiert hier nicht.
+
+Entscheidend für diesen Auftrag ist etwas anderes, und das ist erfüllt:
+**ein State pro Umgebung**. Ob diese Datei auf der Platte oder in S3 liegt,
+ändert an der Isolation nichts.
+
+---
+
+## Teil 2 – Die bestehende Umgebung wird staging
+
+### Was sich geändert hat
+
+| Vorher | Nachher |
+| --- | --- |
+| `infra/*.tf` (Root-Modul) | `infra/modules/tictactest/*.tf` |
+| – | `infra/envs/staging/` (Provider, Modulaufruf, `moved.tf`) |
+| – | `infra/envs/prod/` |
+| `infra/terraform.tfstate` | `infra/envs/staging/terraform.tfstate` |
+| `provider` im selben Verzeichnis wie die Ressourcen | `provider` pro Umgebung, mit `Environment`-Tag |
+
+Die Ressourcen selbst sind unverändert – es sind dieselben Dateien, mit
+`git mv` verschoben, damit die Historie erhalten bleibt.
+
+### Vorgehen
+
+> **Zuerst sichern.** Ein verlorener State bedeutet, dass Terraform die
+> laufenden Ressourcen nicht mehr kennt. Sie laufen weiter, kosten Geld und
+> sind nur noch von Hand aus der AWS-Konsole zu entfernen.
+
+```bash
+# 0. Sicherung, ausserhalb des Repositories
+cp infra/terraform.tfstate ~/tictactest-state-$(date +%F).json
+
+# 1. State an den neuen Ort. Terraform sucht ihn im Verzeichnis des
+#    Root-Moduls, und das ist jetzt infra/envs/staging.
+mv infra/terraform.tfstate        infra/envs/staging/terraform.tfstate
+mv infra/terraform.tfstate.backup infra/envs/staging/terraform.tfstate.backup
+
+# 2. Provider für das neue Root-Modul laden
+terraform -chdir=infra/envs/staging init
+
+# 3. ANSCHAUEN, nicht anwenden
+terraform -chdir=infra/envs/staging plan
+```
+
+### Was `terraform plan` zeigt – und warum
+
+Der Plan zerfällt in drei Gruppen. Die erste ist die wichtige.
+
+**1. Fünfzehn Umbenennungen, keine Änderung.** Terraform meldet pro Ressource
+eine Zeile der Form
+
+```
+  # aws_instance.console has moved to module.tictactest.aws_instance.console
+```
+
+Das ist die Wirkung der `moved`-Blöcke in
+[`infra/envs/staging/moved.tf`](../infra/envs/staging/moved.tf). **Ohne sie**
+sähe derselbe Plan so aus: 15 Ressourcen zerstören, 15 neu anlegen – neue
+Elastic IP, neue Bucket-Namen, neue Spiel-URL. Genau das, was Teil 2 verbietet.
+
+`moved`-Blöcke statt `terraform state mv`: beides funktioniert, aber die Blöcke
+stehen im Repository, laufen auf jeder Maschine gleich und werden im Pull
+Request mitgelesen. `terraform state mv` ist ein Kommando auf einem Laptop, das
+hinterher niemand mehr nachvollziehen kann.
+
+**2. Zwei Neuerstellungen, bewusst in Kauf genommen.**
+
+| Ressource | Warum ersetzt | Warum vertretbar |
+| --- | --- | --- |
+| `aws_security_group.console` | `name_prefix` wird von `tictactest-console-` zu `tictactest-staging-console-`. Der Name einer Security Group ist unveränderlich. | `create_before_destroy = true` ist gesetzt: die neue Gruppe existiert, bevor die alte verschwindet. Keine Lücke, keine Adressänderung. |
+| `aws_instance.console` | `user_data` hat sich geändert (neuer `/env`-Endpunkt, `server_tokens off`), und `user_data_replace_on_change = true` ersetzt die Instanz, statt die Änderung stillschweigend zu ignorieren. | Die **Elastic IP bleibt** – Konsolen-URL und `config.js` ändern sich nicht. Die Instanz ist absichtlich zustandslos: welche Version läuft, steht im Artefakt-Bucket und wird vom Deployment gesetzt, nicht von der Infrastruktur. |
+
+**Folge, die man kennen muss:** die ersetzte Instanz startet **ohne
+Applikation** (`initial_version` ist `null`). `/version` liefert bis zum
+nächsten Deployment 404. Direkt nach dem Apply deshalb:
+
+```bash
+gh workflow run deploy.yaml -f environment=staging -f version=<laufende Version>
+```
+
+Dass das genügt – und dass es kein Datenverlust ist – ist kein Zufall, sondern
+die Eigenschaft, auf die die Infrastruktur ausgelegt wurde: *die Instanz hält
+nichts, was nicht wiederbeschaffbar ist.*
+
+**3. Änderungen an Ort und Stelle.** Alle `Name`-Tags bekommen das
+`-staging`-Suffix, und `default_tags` fügt `Environment = staging` hinzu. Tags
+sind in-place änderbar; dafür wird nichts ersetzt.
+
+### Was ausdrücklich *nicht* umbenannt wurde: die beiden S3-Buckets
+
+Ein S3-Bucket-Name lässt sich nicht ändern. Aus
+`tictactest-frontend-1dead7af…` würde `tictactest-staging-frontend-<neu>`, und
+weil der Website-Endpunkt den Bucket-Namen enthält, wäre das eine **neue
+Spiel-URL** – Teil 2 verlangt ausdrücklich das Gegenteil.
+
+Deshalb behält staging sein historisches Präfix (`bucket_name_prefix =
+"tictactest"` in `envs/staging/main.tf`) und wird über das Tag
+`Environment = staging` zugeordnet. prod wird neu gebaut und bekommt von Anfang
+an saubere Namen: `tictactest-prod-artifacts-*`, `tictactest-prod-frontend-*`.
+
+Das ist die Stelle, an der „eindeutige Namen" und „URL bleibt gleich" sich
+widersprechen. Hier gewinnt die URL, und die Eindeutigkeit kommt aus dem Tag.
+Dokumentiert statt stillschweigend gelöst.
+
+### Anwenden
+
+```bash
+terraform -chdir=infra/envs/staging apply     # Plan nochmals lesen, dann yes
+terraform -chdir=infra/envs/staging plan      # muss jetzt "No changes" sagen
+ops/sync-github-env.sh staging                # Outputs -> GitHub Environment
+```
+
+Die `moved`-Blöcke sind nach dem ersten erfolgreichen Apply wirkungslos. Sie
+bleiben trotzdem stehen: sie kosten nichts und dokumentieren, woher die
+Ressourcen kommen.
+
+---
+
+## Teil 3 – prod aufbauen
+
+```bash
+cd infra/envs/prod
+cp terraform.tfvars.example terraform.tfvars
+terraform init
+terraform apply
+ops/sync-github-env.sh prod
+```
+
+prod startet leer. Das erste Deployment ist ein manuelles – dieselbe Version,
+die auf staging läuft:
+
+```bash
+gh workflow run deploy.yaml -f environment=prod -f version=<version>
+```
+
+### Wie die Isolation zustande kommt
+
+| Forderung | Wodurch erfüllt |
+| --- | --- |
+| Getrennter State | Zwei Verzeichnisse, zwei `terraform.tfstate`. `terraform -chdir=infra/envs/staging destroy` lädt den prod-State nie. |
+| Eindeutige Namen und Tags | `local.name_prefix = "<project>-<environment>"` plus `Environment` in `default_tags`. Ausnahme Buckets staging, oben begründet. |
+| Keine Copy-Paste-Infrastruktur | Die Ressourcen stehen genau einmal, in `infra/modules/tictactest/`. Die beiden `envs/`-Verzeichnisse enthalten keine einzige `resource`. |
+| Ein Deployment erstellt keine Infrastruktur | `deploy.yaml` ruft kein Terraform auf. Es legt ein Jar in einen Bucket, schickt ein SSM-Kommando und synchronisiert einen zweiten Bucket. |
+
+### Nachweis der Isolation
+
+```bash
+terraform -chdir=infra/envs/staging destroy
+curl http://<prod-ip>/version       # muss weiterhin antworten
+curl http://<prod-ip>/env           # prod
+terraform -chdir=infra/envs/staging apply
+ops/sync-github-env.sh staging      # neue IP, neue Bucket-Namen
+gh workflow run deploy.yaml -f environment=staging -f version=<version>
+```
+
+> **Nach jedem destroy/apply ändern sich alle neun Variablen der Umgebung** –
+> Elastic IP, beide Bucket-Namen und die Instanz-ID sind neu, und sämtliche
+> URLs leiten sich daraus ab. Vergessen kann man keine, weil
+> `sync-github-env.sh` alle aus demselben Terraform-Output `github_variables`
+> liest. Verwechseln könnte man die Umgebung – deshalb ist sie ein
+> Pflichtargument, und das Skript bricht ab, wenn der State eine andere
+> Umgebung meldet als die Kommandozeile.
+
+---
+
+## Teil 5 – Unterschiede zwischen staging und prod
+
+| Anforderung aus der Matrix | Umsetzung | Wo |
+| --- | --- | --- |
+| Auf prod ist kein SSH-Zugang offen | `ssh_ingress_cidrs` ist leer **und** eine `validation` lässt für `environment = "prod"` gar keinen anderen Wert zu. Ein Versehen scheitert beim `plan`, nicht erst im Review. | `modules/tictactest/variables.tf` |
+| Das Frontend zeigt auf staging „STAGING" | `config.js` – von Terraform geschrieben – enthält `environment` und `showEnvironmentBanner`; `app.js` rendert daraus ein gelbes Band. Der Unterschied kommt aus der **Konfiguration**, nicht aus dem Artefakt: dasselbe Frontend-Zip zeigt auf staging ein Band und auf prod keines. | `modules/tictactest/storage.tf`, `frontend/app.js` |
+| Keine internen Informationen nach aussen | `server_tokens off` in nginx; die Umgebungsprüfung testet, dass eine 404 weder nginx-Version noch Stacktrace enthält. | `user_data.sh.tftpl`, `.github/scripts/environment-checks.sh` |
+| Die prod-Instanz kann nicht versehentlich gelöscht werden | `disable_api_termination = true`, `force_destroy = false` auf beiden Buckets. | `deletion_protection`-Variable |
+| Gelöschte Frontend-Dateien auf prod wiederherstellbar | Versionierung auf dem Frontend-Bucket, nur auf prod. | `frontend_versioning`-Variable |
+| Die Instanzgrösse ist pro Umgebung konfigurierbar | `instance_type` als Variable in beiden `envs/`. | `envs/*/variables.tf` |
+| `/env` sagt, welche Umgebung man vor sich hat | Neuer nginx-Endpunkt, von der Infrastruktur geschrieben. Schliesst die 🧩-Zeile „Woran erkennt man, in welcher Umgebung man ist?". | `user_data.sh.tftpl` |
+
+### Die Frage aus dem Auftrag: funktioniert `prevent_destroy` nur für prod?
+
+**Nein – und das liegt nicht an Ansatz A, sondern an Terraform.**
+`lifecycle { prevent_destroy = … }` akzeptiert ausschliesslich ein Literal.
+Weder Variable noch Ausdruck ist erlaubt, weil `lifecycle` ausgewertet wird,
+bevor Variablen aufgelöst sind. In einem gemeinsamen Modul gälte die
+Einstellung deshalb zwangsläufig für **beide** Umgebungen – und staging zu
+schützen würde genau den Nachweis verhindern, den Teil 3 verlangt.
+
+Die drei Auswege, und warum der dritte gewählt wurde:
+
+1. *Die Ressource zweimal beschreiben, mit `count`, einmal mit und einmal ohne
+   `prevent_destroy`.* Verstösst gegen „keine Copy-Paste-Infrastruktur" und
+   verdoppelt die Instanz-Definition.
+2. *`prevent_destroy` in beiden Umgebungen.* staging wäre nicht mehr
+   zerstörbar; der Isolationsnachweis fiele weg.
+3. **Den Schutz über Argumente ausdrücken, die Variablen akzeptieren.**
+   `disable_api_termination` und `force_destroy` sind genau das. Sie sind sogar
+   *stärker* als `prevent_destroy`: AWS selbst weist den Aufruf zurück, also
+   schützen sie auch gegen einen Klick in der AWS-Konsole oder ein
+   `aws ec2 terminate-instances` – wogegen `prevent_destroy` nichts ausrichtet,
+   weil es nur Terraform betrifft.
+
+Was Variante 3 fehlt, ist die Weigerung bereits zur Plan-Zeit. Das wird
+organisatorisch abgedeckt: prod wird nur über die Pipeline verändert, und das
+GitHub Environment `prod` verlangt eine Freigabe.

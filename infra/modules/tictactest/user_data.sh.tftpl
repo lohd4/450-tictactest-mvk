@@ -10,6 +10,7 @@ set -euxo pipefail
 exec > >(tee /var/log/tictactest-setup.log) 2>&1
 
 PROJECT="${project_name}"
+ENVIRONMENT="${environment}"
 ARTIFACTS_BUCKET="${artifacts_bucket}"
 AWS_REGION="${aws_region}"
 TTYD_VERSION="${ttyd_version}"
@@ -38,6 +39,13 @@ id -u "$SERVICE_USER" >/dev/null 2>&1 || \
 
 install -d -o root -g root -m 0755 "$CONF_DIR"
 install -d -o root -g "$SERVICE_USER" -m 0775 "$APP_DIR"
+
+# Which environment is this? Served by nginx at /env, which is how the frontend,
+# the smoke tests and a human on the box all tell staging from prod without
+# comparing IP addresses. Written by the infrastructure, never by a deployment -
+# an environment cannot change its identity by being deployed to.
+printf '%s\n' "$ENVIRONMENT" > "$APP_DIR/environment.txt"
+chmod 0644 "$APP_DIR/environment.txt"
 
 # --- ttyd: pinned version, verified checksum --------------------------------
 # ttyd is not in the Amazon Linux repositories. Downloading "latest" would mean
@@ -181,6 +189,18 @@ server {
 		add_header Cache-Control "no-store" always;
 	}
 
+	# Which environment answers here, plain text, e.g. "staging".
+	# Written once by the provisioning script, never by a deployment, so it
+	# cannot drift. The smoke tests assert against it to make sure they are
+	# talking to the environment they think they are - the cheapest possible
+	# guard against deploying to, or accepting, the wrong box.
+	location = /env {
+		alias /opt/tictactest/environment.txt;
+		default_type text/plain;
+		add_header Access-Control-Allow-Origin "*" always;
+		add_header Cache-Control "no-store" always;
+	}
+
 	# Everything else is ttyd: the xterm.js page, /token and the /ws WebSocket.
 	location / {
 		proxy_pass http://127.0.0.1:7681;
@@ -233,6 +253,12 @@ http {
 	tcp_nopush on;
 	keepalive_timeout 65;
 	types_hash_max_size 4096;
+
+	# "Auf prod gibt es keine internen Informationen nach aussen": without this,
+	# every response and every error page advertises the exact nginx version.
+	# Harmless on its own, free to switch off, and there is no reason for
+	# staging to behave differently from prod here.
+	server_tokens off;
 
 	include /etc/nginx/mime.types;
 	default_type application/octet-stream;

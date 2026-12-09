@@ -14,11 +14,11 @@ data "aws_subnets" "default" {
 }
 
 resource "aws_security_group" "console" {
-  name_prefix = "${var.project_name}-console-"
+  name_prefix = "${local.name_prefix}-console-"
   description = "TicTacTest web console: public HTTP, optional SSH, outbound for artefacts"
   vpc_id      = data.aws_vpc.default.id
 
-  tags = { Name = "${var.project_name}-console" }
+  tags = { Name = "${local.name_prefix}-console" }
 
   lifecycle {
     create_before_destroy = true

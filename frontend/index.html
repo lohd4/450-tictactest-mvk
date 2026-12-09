@@ -11,6 +11,9 @@
 	<script src="config.js"></script>
 </head>
 <body>
+<!-- Filled by app.js from config.js, which Terraform writes per environment.
+     Empty and hidden on prod. See docs/environments.md. -->
+<div id="env-banner" role="status" hidden></div>
 <header>
 	<h1>TicTacTest</h1>
 	<p class="tagline">Tic-Tac-Toe in der Web-Konsole &ndash; du bist <b class="x">X</b>, der Computer ist <b class="o">O</b>.</p>

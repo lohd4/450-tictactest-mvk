@@ -24,8 +24,15 @@ resource "aws_instance" "console" {
 
   vpc_security_group_ids = [aws_security_group.console.id]
 
+  # Protection that survives a `terraform destroy` AND a stray click in the AWS
+  # console, unlike lifecycle.prevent_destroy - and unlike it, this argument
+  # accepts a variable, so it can be true for prod only. See the comment on
+  # variable "deletion_protection".
+  disable_api_termination = var.deletion_protection
+
   user_data = templatefile("${path.module}/user_data.sh.tftpl", {
     project_name     = var.project_name
+    environment      = var.environment
     ttyd_version     = var.ttyd_version
     ttyd_sha256      = var.ttyd_sha256
     ttyd_max_clients = var.ttyd_max_clients
@@ -59,7 +66,7 @@ resource "aws_instance" "console" {
     delete_on_termination = true
   }
 
-  tags = { Name = "${var.project_name}-console" }
+  tags = { Name = "${local.name_prefix}-console" }
 }
 
 # A Learner Lab session stops the instance and starts it again later, which
@@ -67,7 +74,7 @@ resource "aws_instance" "console" {
 # therefore the frontend's config.js - valid across sessions.
 resource "aws_eip" "console" {
   domain = "vpc"
-  tags   = { Name = "${var.project_name}-console" }
+  tags   = { Name = "${local.name_prefix}-console" }
 }
 
 resource "aws_eip_association" "console" {
