@@ -1,0 +1,26 @@
+# Applies to infra/ and everything under it, so one copy covers both
+# envs/staging and envs/prod.
+
+# State holds every attribute of every resource, including things that are
+# sensitive in other projects. It never belongs in Git - and with one state file
+# per environment directory there are now several of them to keep out.
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl.bak
+crash.log
+
+# Real variable values (account-specific, sometimes sensitive).
+*.tfvars
+!*.tfvars.example
+
+# The provider lock files ARE committed: they pin exact provider versions and
+# hashes so every machine and every CI run resolves the same provider. There is
+# one per root module (envs/staging, envs/prod); modules do not have their own.
+# (The repo root .gitignore excludes all dotfiles, hence this re-inclusion.)
+!.terraform.lock.hcl
+
+# Saved plan files: binary, machine-specific, and they can embed resource
+# attribute values. Never committed.
+tfplan
+*.tfplan
