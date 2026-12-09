@@ -64,6 +64,7 @@ AssertJ, GitHub-Actions-CI.
 | --- | --- | --- | --- |
 | 0.1 | 2026-09-09 | L. Dätwyler | Erststruktur  |
 | 0.2 | 2026-10-25 | L. Dätwyler | End-to-End-Teststufe ergänzt (JUnit Pioneer `@StdIo`, eigener Gradle-Task `e2eTest`, CI-Integration); Fehler gefunden und test-first behoben (§5.5, §7.4) |
+| 0.3 | 2026-12-09 | L. Dätwyler | §5.7 Quality Gates für staging → prod inkl. Spalte „Umsetzung in der Pipeline", §5.8 Rollback (Auftrag 324-3). Ergänzt, weil die Pipeline Bedingungen durchsetzen muss, die das Testkonzept bis dahin nicht benannt hatte |
 
 - **Applikations-Stand:** Git `main` @ `2d3e4bb` (2026-09-08).
 - **Dokumentablage:** `doc/TESTKONZEPT.md` im Projekt-Repository.
@@ -335,6 +336,63 @@ DoS-anfälligem Verhalten.
 - Automatisierte Testsuite (`src/test/**`).
 - CI-Konfiguration + grüner CI-Lauf.
 - Testberichte der CI (JUnit-XML / HTML, siehe §6.4).
+
+### 5.7 Quality Gates und Freigabe für den Übergang staging → prod
+
+Jeder Release landet automatisch auf staging. Nach prod gelangt nur, was diese
+Tabelle erfüllt. Sie ist die **einzige** Stelle, an der die Bedingungen
+festgelegt werden: die Pipeline setzt sie um, erfindet aber keine dazu. Soll
+eine Bedingung sich ändern, ändert sie sich hier zuerst
+(Auftrag 324-3: „Hier legen Sie keine neuen Bedingungen fest").
+
+**Spalte „Umsetzung in der Pipeline"** beantwortet für jedes Kriterium: wird es
+technisch erzwungen – und wenn ja, von welchem Job oder welcher Einstellung –
+oder hängt es an einem Menschen?
+
+| # | Bedingung | Warum | Umsetzung in der Pipeline | Art |
+| --- | --- | --- | --- | --- |
+| **G0** | Die Promotion läuft auf dem Release-Tag `v<version>` | Nur ein getaggter, unveränderlicher Stand darf nach prod. Ein Branch-Stand kann sich zwischen Freigabe und Deployment ändern | `promote.yaml` wird mit `--ref v<version>` gestartet; `promotion-gates.sh` G0 prüft `github.ref_type`/`ref_name`. Zusätzlich die *deployment tag rule* `v*` des Environments `prod` | **technisch** (doppelt) |
+| **G1** | Das Release-Tag existiert | Ohne Tag gibt es keinen reproduzierbaren Stand | `promotion-gates.sh` G1 | **technisch** |
+| **G2** | GitHub Release ist veröffentlicht, kein Entwurf | Ein Entwurf hat keine öffentlich abrufbaren Artefakte | `promotion-gates.sh` G2 | **technisch** |
+| **G3** | Jar **und** Frontend-Archiv liegen mit `.sha256` am Release | prod bekommt dieselben Artefakte wie staging; ohne Prüfsumme ist „dieselben" nicht nachweisbar | `promotion-gates.sh` G3; Nachweis im Job `proof` von `promote.yaml` | **technisch** |
+| **G4** | Der Release ist nicht als abgelehnt markiert | Ein bei der Abnahme durchgefallener Release darf prod nie erreichen, auch nicht über ein manuelles Deployment | Abgelehnt = **Pre-Release** auf GitHub. Geprüft in `promotion-gates.sh` G4 **und** im Schritt „Refuse rejected releases on prod" in `deploy.yaml`, durch den jeder Weg nach prod führt | **technisch** (doppelt) |
+| **G5** | CI war auf dem getaggten Commit grün (Tests, E2E, Coverage-Gate nach §4.3) | Ein Release aus rotem Code ist kein Kandidat | `release.yaml` bricht vor dem Publizieren ab (`test`, `e2eTest`, `jacocoTestCoverageVerification`); `promotion-gates.sh` G5 prüft die Check-Runs zusätzlich nach, weil ein Release auch von Hand entstehen kann | **technisch** |
+| **G6** | staging läuft **genau** diese Version | „Auf staging abgenommen" ist wertlos, wenn staging inzwischen etwas anderes fährt – die Abnahme beträfe einen Stand, den es nicht mehr gibt | `promotion-gates.sh` G6 fragt `/version` und `/env` der Umgebung staging ab | **technisch** |
+| **G7** | Die Smoke-Tests auf staging sind **jetzt** grün | Die Freigabe kann Tage nach dem Deployment erfolgen. „War grün" ist keine Aussage über heute | `promotion-gates.sh` G7 führt `smoke-test.sh` gegen staging aus, unmittelbar vor der Freigabeanfrage | **technisch** |
+| **G8** | Die Umgebungsprüfungen auf staging sind grün | Eine Umgebung kann korrekt deployt und trotzdem falsch konfiguriert sein | `promotion-gates.sh` G8 führt `environment-checks.sh` aus; der Report wird als Artefakt abgelegt | **technisch** (Umfang wächst mit Auftrag 450-2) |
+| **G9** | Das Abnahmeprotokoll ist verlinkt | Wer freigibt, muss lesen können, was abgenommen wurde, ohne jemanden zu fragen | `promotion-gates.sh` G9: Eingabe `acceptance_url` oder ein Abnahme-Link in den Release-Notes; erscheint in der Zusammenfassung des Laufs | **technisch** (die *Qualität* des Protokolls bleibt menschlich) |
+| **G10** | Freigabe durch eine berechtigte Person | Vier-Augen-Prinzip: der letzte Schritt vor echten Spielenden ist eine bewusste Entscheidung, keine Folge eines Merges | *Required Reviewers* am GitHub Environment `prod`. Der Deploy-Job wartet, bis jemand freigibt | **technisch erzwungen, inhaltlich menschlich** |
+| **G11** | Nach dem Deployment auf prod sind Smoke-Tests und Umgebungsprüfungen grün | Eine Freigabe ist keine Garantie. Was auf prod ankommt, wird geprüft wie alles andere | Dieselben Schritte in `deploy.yaml`, die auch nach dem staging-Deployment laufen. Rot ⇒ der Lauf schlägt fehl ⇒ Rollback nach §5.8 | **technisch** |
+
+**Bewusst nur organisatorisch** – und damit die ehrliche Antwort auf die Frage
+des Auftrags:
+
+| Kriterium | Warum nicht technisch erzwungen |
+| --- | --- |
+| Inhaltliche Qualität der Abnahme | Die Pipeline prüft, *dass* ein Protokoll verlinkt ist, nicht *was* darin steht. Das kann sie nicht, und so zu tun als ob wäre schlimmer als die Lücke zu benennen |
+| Angemessenheit des Zeitpunkts (Freitagabend, Ferien) | Steckt in der Entscheidung des Reviewers |
+| Explorative Tests auf staging (§3.3) | Manuell, nicht Teil der Abnahme |
+
+### 5.8 Rollback
+
+Ein Rollback ist ein gewöhnliches Deployment einer früheren, bereits
+freigegebenen Version – kein Sonderweg:
+
+```bash
+gh workflow run deploy.yaml -f environment=prod -f version=<frühere version>
+```
+
+- Bedingung: die Zielversion war schon einmal auf prod freigegeben.
+- Die Änderungserkennung erkennt die Rückwärtsbewegung und deployt **beide**
+  Hälften, statt eine zu überspringen (`detect-changes.sh`).
+- G4 und G10 gelten auch hier: eine abgelehnte Version ist auch als
+  Rollback-Ziel abgelehnt, und die Freigabe ist dieselbe.
+- Danach gelten dieselben Smoke-Tests (G11).
+
+Rollback ist für TicTacTest ausdrücklich der billige, sichere Weg, weil die
+Anwendung keinen persistenten Zustand hat. Ab dem Moment, in dem es eine
+Rangliste gibt, gilt die Datenbank-Diskussion in
+[docs/environments.md](../docs/environments.md), Szenario D.
 
 ---
 

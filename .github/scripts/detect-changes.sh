@@ -1,21 +1,37 @@
 #!/usr/bin/env bash
-# Decides what a release has to deploy: backend, frontend, both or nothing.
+# Decides what a deployment has to do: backend, frontend, both or nothing.
 #
-# The comparison is against the PREVIOUS RELEASE TAG, not the previous commit.
-# A release is the unit that gets deployed, so "has the backend changed?" can
-# only mean "has it changed since the last thing we deployed?". Comparing
-# against the previous commit would miss everything that landed on main between
-# two releases, and would deploy nothing for a release that bundles ten commits.
+# The comparison is against THE VERSION THAT IS RUNNING IN THE TARGET
+# ENVIRONMENT, not against the previous release tag.
 #
-# This is also why the GitHub Actions `paths:` filter cannot do this job: it
-# only looks at the commits contained in the triggering push, and a tag push
-# contains no commits at all. It would never fire.
+# That distinction is the whole point of this rewrite (Auftrag 324-3, Teil 3;
+# the failure mode is Szenario B in docs/environments.md). With two environments
+# the previous tag is simply the wrong question:
 #
-# Usage: detect-changes.sh <tag>        e.g. detect-changes.sh v1.3.0
-# Writes backend=/frontend=/previous_tag= to $GITHUB_OUTPUT (and stdout).
+#   * staging runs v1.3.0 and prod still runs v1.2.0 because v1.3.0 was
+#     rejected. Promoting v1.4.0 to prod must carry everything since v1.2.0 -
+#     comparing against the previous tag v1.3.0 would skip the backend if only
+#     the frontend changed in v1.4.0, and prod would never receive the backend
+#     change from v1.3.0.
+#   * a hotfix v1.2.1 is tagged off v1.2.0 while v1.3.0 already exists. Sorted
+#     by version, the tag before v1.2.1 is v1.2.0 - right by luck. Sorted by
+#     date it would be v1.3.0, and the diff would show the hotfix as a
+#     *revert* of everything in v1.3.0.
+#
+# Asking the environment what it runs removes both problems: there is exactly
+# one correct answer and the environment is the one that knows it.
+#
+# Usage: detect-changes.sh <tag> [running-version]
+#   <tag>              version being deployed, e.g. v1.3.0
+#   [running-version]  what the environment reports at /version, e.g. 1.2.0.
+#                      Empty or unknown means "nothing deployed there yet".
+#
+# Writes backend=/frontend=/compared_with= to $GITHUB_OUTPUT (and stdout).
 set -euo pipefail
 
-tag="${1:?usage: detect-changes.sh <tag>}"
+tag="${1:?usage: detect-changes.sh <tag> [running-version]}"
+running="${2:-}"
+running="${running#v}"
 
 emit() {
 	echo "$1"
@@ -23,32 +39,61 @@ emit() {
 	return 0
 }
 
-# --- which release came before this one? ------------------------------------
-# Only v* tags count; anything else is not a release of ours.
-#
-# "The newest tag that is not this one" would be wrong: when an OLDER version
-# is redeployed on purpose (rollback), that would compare against a release
-# made *after* it and invert the result. So walk the tags in version order and
-# take the one immediately before this tag.
-previous_tag=$(git tag --list 'v*' --sort=version:refname \
-	| awk -v current="$tag" '$0 == current { found = 1; exit } { prev = $0 } END { if (found) print prev }')
-
-if [ -z "$previous_tag" ]; then
-	# The very first release has nothing to compare against, so everything is
-	# new by definition - deploy both halves.
-	echo "no previous release tag: first release, deploying everything"
-	emit "previous_tag="
+deploy_everything() {
+	echo "$1"
+	emit "compared_with="
 	emit "backend=true"
 	emit "frontend=true"
 	exit 0
+}
+
+# --- does the version we are deploying even exist? --------------------------
+# Without this, a missing tag surfaces as a raw "fatal: ambiguous argument"
+# from git diff further down, which says nothing about what to do about it.
+# Usually a shallow checkout (fetch-depth is not 0) or a deleted tag.
+if ! git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null; then
+	echo "::error::no tag '$tag' in this checkout - is the tag pushed, and does the job check out with fetch-depth: 0?"
+	exit 1
 fi
 
-echo "comparing $previous_tag..$tag"
-changed=$(git diff --name-only "$previous_tag".."$tag")
+# --- what is the environment running right now? -----------------------------
+
+if [ -z "$running" ]; then
+	deploy_everything "the environment reports no version: nothing deployed there yet, deploying everything"
+fi
+
+running_tag="v$running"
+
+if [ "$running_tag" = "$tag" ]; then
+	echo "the environment already runs $tag"
+	emit "compared_with=$running_tag"
+	emit "backend=false"
+	emit "frontend=false"
+	exit 0
+fi
+
+# The running version must be a tag we can diff against. It will not be if the
+# environment was seeded by hand, or if the tag was deleted. Guessing would be
+# worse than redeploying both halves.
+if ! git rev-parse --verify --quiet "refs/tags/$running_tag" >/dev/null; then
+	deploy_everything "no tag '$running_tag' in this checkout (environment seeded outside the pipeline?) - deploying everything"
+fi
+
+# Going backwards is a rollback: an explicit "put that version there", where the
+# environment may be in any state. Never skip a half.
+newer=$(printf '%s\n%s\n' "$running_tag" "$tag" | sort -V | tail -1)
+if [ "$newer" = "$running_tag" ]; then
+	deploy_everything "rollback: $tag is older than the running $running_tag - deploying everything"
+fi
+
+# --- what changed between there and here? -----------------------------------
+
+echo "environment runs $running_tag, deploying $tag - comparing $running_tag..$tag"
+changed=$(git diff --name-only "$running_tag".."$tag")
 
 if [ -z "$changed" ]; then
-	echo "no file changes between $previous_tag and $tag"
-	emit "previous_tag=$previous_tag"
+	echo "no file changes between $running_tag and $tag"
+	emit "compared_with=$running_tag"
 	emit "backend=false"
 	emit "frontend=false"
 	exit 0
@@ -98,6 +143,6 @@ while IFS= read -r file; do
 	esac
 done <<< "$changed"
 
-emit "previous_tag=$previous_tag"
+emit "compared_with=$running_tag"
 emit "backend=$backend"
 emit "frontend=$frontend"

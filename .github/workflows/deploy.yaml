@@ -1,112 +1,212 @@
 name: Deploy
 
-# Deployment happens for a RELEASE, never for a push.
+# Puts one already-published release into one environment.
 #
-#   workflow_call      release.yaml calls this once the release exists, so a
-#                      tag deploys exactly the artefacts it just published.
+#   workflow_call      release.yaml calls this for staging once the release
+#                      exists, and promote.yaml calls it for prod once the
+#                      gates have passed and a reviewer has approved.
 #                      (A `release:` trigger would not work: events raised by
 #                      GITHUB_TOKEN do not start other workflows.)
-#   workflow_dispatch  deploy any already-published version on purpose -
-#                      rollback, or rebuilding the environment after a
+#   workflow_dispatch  deploy any published version to a chosen environment on
+#                      purpose - rollback, or rebuilding an environment after a
 #                      terraform destroy / apply.
 #
-# There is deliberately no `push:` trigger of any kind.
+# There is deliberately no `push:` trigger of any kind: a push to main deploys
+# nothing, anywhere.
+#
+# Nothing about either environment is written down in this file. Every address,
+# bucket and instance id comes from the GitHub Environment named by the
+# `environment` input, which is filled from the Terraform outputs by
+# ops/sync-github-env.sh. Swapping staging for prod changes one string.
 on:
   workflow_call:
     inputs:
+      environment:
+        description: 'Target environment (staging or prod)'
+        required: true
+        type: string
       version:
         description: 'Version to deploy, without the v (e.g. 1.3.0)'
         required: true
         type: string
+    outputs:
+      deployed:
+        description: 'true if anything was actually deployed'
+        value: ${{ jobs.deploy.outputs.deployed }}
+      jar_sha256:
+        description: 'SHA-256 of the jar that was put into the environment'
+        value: ${{ jobs.deploy.outputs.jar_sha256 }}
+      frontend_sha256:
+        description: 'SHA-256 of the frontend archive that was put into the environment'
+        value: ${{ jobs.deploy.outputs.frontend_sha256 }}
   workflow_dispatch:
     inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        type: choice
+        options: [staging, prod]
       version:
-        description: 'Published version to (re)deploy, e.g. 1.2.0 — deploys backend AND frontend'
+        description: 'Published version to (re)deploy, e.g. 1.2.0 - deploys backend AND frontend'
         required: true
         type: string
 
-# Two deployments must never run at once: they would fight over the same
-# instance and the same bucket, and the version check of the slower one would
-# see the other one's result. Queued, not cancelled - a half-finished
-# deployment is worse than a late one.
+# Two deployments into the SAME environment must never run at once: they would
+# fight over the same instance and the same bucket, and the version check of the
+# slower one would see the other one's result. Queued, not cancelled - a
+# half-finished deployment is worse than a late one.
+#
+# The environment is part of the group name, so a staging deployment and a prod
+# deployment do run in parallel. With a single global group they would block
+# each other for no reason - exactly the problem noted in docs/environments.md,
+# Szenario C.
 concurrency:
-  group: deploy-production
+  group: deploy-${{ inputs.environment }}
   cancel-in-progress: false
 
-env:
-  AWS_REGION: ${{ vars.AWS_REGION }}
-
 jobs:
-  plan:
-    name: What needs deploying?
+  # One job, not four. Every job that names a protected environment triggers its
+  # own approval request, so splitting plan/backend/frontend/smoke across jobs
+  # would ask a reviewer to approve the same prod deployment four times. One job
+  # means one approval, one concurrency slot, and one place where a failure
+  # stops everything that follows.
+  deploy:
+    name: ${{ inputs.environment }} ← ${{ inputs.version }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read # checkout, and reading the release in the prod guard below
+    environment:
+      name: ${{ inputs.environment }}
+      # Shows a direct link to the deployed environment on the run and under
+      # Deployments.
+      url: ${{ vars.PLAY_URL }}
     outputs:
-      version: ${{ steps.decide.outputs.version }}
-      backend: ${{ steps.decide.outputs.backend }}
-      frontend: ${{ steps.decide.outputs.frontend }}
+      deployed: ${{ steps.plan.outputs.backend == 'true' || steps.plan.outputs.frontend == 'true' }}
+      jar_sha256: ${{ steps.checksums.outputs.jar }}
+      frontend_sha256: ${{ steps.checksums.outputs.frontend }}
+
     steps:
       - uses: actions/checkout@v5
         with:
-          # Change detection needs the full tag history; the default shallow
-          # clone has neither the previous tag nor the commits in between.
+          # Change detection diffs two tags, and the default shallow clone has
+          # neither the tags nor the commits between them.
           fetch-depth: 0
 
-      - name: Decide
-        id: decide
+      # Fails in two seconds with a precise message instead of ten minutes later
+      # with an empty bucket name somewhere inside the AWS CLI.
+      - name: Check the environment is configured
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          DECLARED_ENVIRONMENT: ${{ vars.ENVIRONMENT }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          INSTANCE_ID: ${{ vars.INSTANCE_ID }}
+          ARTIFACTS_BUCKET: ${{ vars.ARTIFACTS_BUCKET }}
+          FRONTEND_BUCKET: ${{ vars.FRONTEND_BUCKET }}
+          VERSION_URL: ${{ vars.VERSION_URL }}
+          ENV_URL: ${{ vars.ENV_URL }}
+          CONSOLE_URL: ${{ vars.CONSOLE_URL }}
+          PLAY_URL: ${{ vars.PLAY_URL }}
+        run: |
+          missing=()
+          for v in AWS_REGION INSTANCE_ID ARTIFACTS_BUCKET FRONTEND_BUCKET \
+                   VERSION_URL ENV_URL CONSOLE_URL PLAY_URL; do
+            [ -n "${!v}" ] || missing+=("$v")
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::GitHub Environment '$ENVIRONMENT' is missing: ${missing[*]}"
+            echo "Run  ops/sync-github-env.sh $ENVIRONMENT  after a terraform apply."
+            exit 1
+          fi
+          # The variables must agree about which environment they describe.
+          # Catches the sync script having been pointed at the wrong env -
+          # the one mistake that would deploy staging's artefacts onto prod's
+          # instance while every other check still looked green.
+          if [ "$DECLARED_ENVIRONMENT" != "$ENVIRONMENT" ]; then
+            echo "::error::Environment '$ENVIRONMENT' carries ENVIRONMENT='$DECLARED_ENVIRONMENT' - these variables belong to another environment"
+            exit 1
+          fi
+
+      # "Abgelehnter Release erreicht prod nicht, AUCH NICHT MANUELL."
+      #
+      # Promote to prod runs the full gate list before asking for approval, but
+      # this workflow can also be started directly - and then only the
+      # Environment's approval stands between a rejected release and
+      # production. A reviewer cannot be expected to remember which versions
+      # failed acceptance, so the refusal happens here, in the one place every
+      # route to prod passes through.
+      #
+      # A release that failed acceptance is marked as a pre-release; see
+      # docs/deployment.md, "Abgelehnter Release".
+      - name: Refuse rejected releases on prod
+        if: inputs.environment == 'prod'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          tag="v${VERSION#v}"
+          state=$(gh release view "$tag" --repo "$REPO" --json isPrerelease,isDraft \
+                  --jq '.isPrerelease, .isDraft' 2>/dev/null | paste -sd, -)
+          case "$state" in
+            true,*|*,true)
+              echo "::error::$tag is marked as a pre-release or draft - it failed acceptance and must not reach prod"
+              exit 1 ;;
+            false,false)
+              echo "$tag is a published, non-rejected release" ;;
+            *)
+              echo "::error::no published GitHub release for $tag - prod only ever receives released artefacts"
+              exit 1 ;;
+          esac
+
+      - name: Ask the environment what it is running
+        id: running
+        env:
+          VERSION_URL: ${{ vars.VERSION_URL }}
+        run: |
+          # No -f: a 404 here is a legitimate answer ("nothing deployed yet"),
+          # not an error. Only the value matters.
+          running=$(curl -sS --max-time 10 "$VERSION_URL" 2>/dev/null | tr -d '[:space:]' || true)
+          case "$running" in
+            [0-9]*) echo "environment currently runs $running" ;;
+            *)      echo "environment reports no usable version ('${running:-<nothing>}')"; running="" ;;
+          esac
+          echo "running=$running" >> "$GITHUB_OUTPUT"
+
+      - name: What needs deploying?
+        id: plan
         env:
           VERSION: ${{ inputs.version }}
+          RUNNING: ${{ steps.running.outputs.running }}
           IS_MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           version="${VERSION#v}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
           if [ "$IS_MANUAL" = "true" ]; then
-            # A manual deployment is an explicit "put this version there":
-            # the environment may be in any state, so never skip a half.
+            # A manual deployment is an explicit "put this version there": the
+            # environment may be in any state, so never skip a half.
             echo "manual deployment of $version - deploying both halves"
-            echo "backend=true" >> "$GITHUB_OUTPUT"
-            echo "frontend=true" >> "$GITHUB_OUTPUT"
+            printf 'backend=true\nfrontend=true\ncompared_with=\n' >> "$GITHUB_OUTPUT"
           else
-            bash .github/scripts/detect-changes.sh "v$version"
+            bash .github/scripts/detect-changes.sh "v$version" "$RUNNING"
           fi
 
-      - name: Summary
-        env:
-          V: ${{ steps.decide.outputs.version }}
-          B: ${{ steps.decide.outputs.backend }}
-          F: ${{ steps.decide.outputs.frontend }}
-        run: |
-          {
-            echo "### Deployment plan for \`$V\`"
-            echo ""
-            echo "| Teil | Aktion |"
-            echo "| --- | --- |"
-            echo "| Backend | $([ "$B" = true ] && echo 'wird deployt' || echo 'unverändert') |"
-            echo "| Frontend | $([ "$F" = true ] && echo 'wird deployt' || echo 'unverändert') |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  backend:
-    name: Backend
-    needs: plan
-    if: needs.plan.outputs.backend == 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-
       - name: Configure AWS credentials
+        if: steps.plan.outputs.backend == 'true' || steps.plan.outputs.frontend == 'true'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           # Learner Lab credentials are temporary and include a session token.
-          # They are Secrets (they grant access); the region and the resource
-          # identifiers below are Variables (they are not sensitive).
+          # They are Secrets of this environment (they grant access to it); the
+          # region and the resource identifiers are Variables (not sensitive).
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
           aws-region: ${{ vars.AWS_REGION }}
 
-      - name: Deploy jar and verify the running version
+      - name: Backend
+        if: steps.plan.outputs.backend == 'true'
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
+          VERSION: ${{ steps.plan.outputs.version }}
           ARTIFACTS_BUCKET: ${{ vars.ARTIFACTS_BUCKET }}
           INSTANCE_ID: ${{ vars.INSTANCE_ID }}
           VERSION_URL: ${{ vars.VERSION_URL }}
@@ -114,53 +214,76 @@ jobs:
           REPO: ${{ github.repository }}
         run: bash .github/scripts/deploy-backend.sh
 
-  frontend:
-    name: Frontend
-    needs: plan
-    if: needs.plan.outputs.frontend == 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          aws-region: ${{ vars.AWS_REGION }}
-
-      - name: Deploy frontend and verify what is served
+      - name: Frontend
+        if: steps.plan.outputs.frontend == 'true'
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
+          VERSION: ${{ steps.plan.outputs.version }}
           FRONTEND_BUCKET: ${{ vars.FRONTEND_BUCKET }}
           PLAY_URL: ${{ vars.PLAY_URL }}
           AWS_REGION: ${{ vars.AWS_REGION }}
           REPO: ${{ github.repository }}
         run: bash .github/scripts/deploy-frontend.sh
 
-  done:
-    name: Result
-    needs: [plan, backend, frontend]
-    if: always()
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Report
+      # --- after every deployment, on staging and on prod alike -------------
+
+      - name: Smoke tests
         env:
-          V: ${{ needs.plan.outputs.version }}
-          B: ${{ needs.backend.result }}
-          F: ${{ needs.frontend.result }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          ENV_URL: ${{ vars.ENV_URL }}
+          VERSION_URL: ${{ vars.VERSION_URL }}
+          CONSOLE_URL: ${{ vars.CONSOLE_URL }}
           PLAY_URL: ${{ vars.PLAY_URL }}
+        run: bash .github/scripts/smoke-test.sh
+
+      - name: Environment checks (Auftrag 450-2)
+        id: envchecks
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          ENV_URL: ${{ vars.ENV_URL }}
+          VERSION_URL: ${{ vars.VERSION_URL }}
+          CONSOLE_URL: ${{ vars.CONSOLE_URL }}
+          PLAY_URL: ${{ vars.PLAY_URL }}
+          REPORT: environment-checks-${{ inputs.environment }}.md
+        run: bash .github/scripts/environment-checks.sh
+
+      - name: Upload the environment check report
+        if: always() && steps.envchecks.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: environment-checks-${{ inputs.environment }}-${{ steps.plan.outputs.version }}
+          path: environment-checks-${{ inputs.environment }}.md
+          if-no-files-found: warn
+
+      # --- what exactly is now running there? -------------------------------
+      # Recorded so a promotion can PROVE that prod received the same bytes
+      # that were accepted on staging, rather than asserting it.
+
+      - name: Checksums of the deployed artefacts
+        id: checksums
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          REPO: ${{ github.repository }}
         run: |
+          base="https://github.com/${REPO}/releases/download/v${VERSION}"
+          jar=$(curl -fsSL "${base}/tictactest-${VERSION}.jar.sha256" | awk '{print $1}')
+          fe=$(curl -fsSL "${base}/tictactest-frontend-${VERSION}.zip.sha256" | awk '{print $1}')
+          echo "jar=$jar" >> "$GITHUB_OUTPUT"
+          echo "frontend=$fe" >> "$GITHUB_OUTPUT"
           {
-            echo "### Deployment \`$V\`"
+            echo "### Deployment \`${{ inputs.environment }}\` → \`$VERSION\`"
             echo ""
-            echo "| Teil | Ergebnis |"
+            echo "| Teil | Aktion |"
             echo "| --- | --- |"
-            echo "| Backend | $B |"
-            echo "| Frontend | $F |"
+            echo "| Backend | ${{ steps.plan.outputs.backend == 'true' && 'deployt' || 'unverändert' }} |"
+            echo "| Frontend | ${{ steps.plan.outputs.frontend == 'true' && 'deployt' || 'unverändert' }} |"
+            echo "| Verglichen mit | \`${{ steps.plan.outputs.compared_with || 'nichts – Vollausspielung' }}\` |"
             echo ""
-            echo "[Spielen]($PLAY_URL)"
+            echo "Artefakt-Prüfsummen (SHA-256), aus dem Release:"
+            echo ""
+            echo "| Artefakt | SHA-256 |"
+            echo "| --- | --- |"
+            echo "| \`tictactest-$VERSION.jar\` | \`$jar\` |"
+            echo "| \`tictactest-frontend-$VERSION.zip\` | \`$fe\` |"
           } >> "$GITHUB_STEP_SUMMARY"
-          # "skipped" is a valid outcome (nothing changed); only real failures count.
-          case "$B$F" in *failure*|*cancelled*) exit 1 ;; esac

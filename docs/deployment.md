@@ -9,6 +9,19 @@ Vorgelagert: [docs/webkonsole.md](webkonsole.md) beschreibt die Web-Konsole
 selbst (Werkzeugwahl, Sicherheit, Versionsabfrage), [RELEASE.md](../RELEASE.md)
 den Release-Prozess, der die Artefakte erzeugt.
 
+> **Achtung, zwei Zeitstände in einem Dokument.** Die Abschnitte 1–10
+> beschreiben die Welt mit **einer** Umgebung (Web-App-Auftrag 2 und 3). Seit
+> Auftrag 324-2 gibt es **zwei**, und die Konfiguration liegt nicht mehr in
+> `infra/`, sondern in `infra/envs/staging/` und `infra/envs/prod/`. Jedes
+> `cd infra` bzw. `terraform -chdir=infra` unten heisst heute
+> `terraform -chdir=infra/envs/<umgebung>`.
+>
+> Für den laufenden Betrieb gilt
+> **[Auftrag 324-3 – Promotion nach prod und Hotfix](#auftrag-324-3--promotion-nach-prod-und-hotfix)**
+> ab Abschnitt 11; bei Widersprüchen gewinnt dieser Teil. Die Abschnitte 1–10
+> bleiben stehen, weil sie das *Warum* der Bausteine erklären (S3 statt direkt
+> von GitHub, SSM statt SSH, Secrets-Grundsätze), und das gilt unverändert.
+
 ---
 
 ## 1. Überblick
@@ -1172,4 +1185,428 @@ curl -s "$(cd infra && terraform output -raw play_url)/version.json"
 gh secret set AWS_ACCESS_KEY_ID
 gh secret set AWS_SECRET_ACCESS_KEY
 gh secret set AWS_SESSION_TOKEN
+```
+
+---
+
+# Auftrag 324-3 – Promotion nach prod und Hotfix
+
+Alles oberhalb dieser Linie beschreibt die Welt mit **einer** Umgebung. Ab hier
+gibt es zwei, und dieser Abschnitt ist für den laufenden Betrieb der
+massgebliche. Wo sich etwas widerspricht, gilt dieser Abschnitt.
+
+Ergänzend: [docs/environments.md](environments.md) erklärt die Umgebungen
+selbst und den Terraform-Aufbau, [doc/TESTKONZEPT.md](../doc/TESTKONZEPT.md)
+§5.7 die Gates und wer freigibt.
+
+## 11. Der Weg eines Releases
+
+```
+  git tag v1.3.0 && git push --tags
+        │
+        ▼
+  release.yaml ─────────────────────────────── Tests, E2E, Coverage-Gate
+        │                                      Jar + Frontend-Zip + SHA-256
+        │                                      GitHub Release
+        ▼
+  deploy.yaml (environment: staging)  ← automatisch, ohne Rückfrage
+        │
+        ├─ Änderungserkennung gegen die auf STAGING laufende Version
+        ├─ Backend (S3 + SSM) / Frontend (S3 sync)
+        ├─ Smoke-Tests
+        └─ Umgebungsprüfungen  → Report als Artefakt
+        │
+        ▼
+  Abnahme auf staging  (Auftrag 450-2, von Hand)
+        │
+        ├── durchgefallen → Release als Pre-Release markieren. Ende.
+        │
+        ▼
+  promote.yaml --ref v1.3.0   ← von Hand gestartet
+        │
+        ├─ Gates G0–G9 (Testkonzept §5.7)      ohne Wartezeit, vor der Freigabe
+        │     rot → keine Freigabeanfrage, Ende
+        ▼
+  deploy.yaml (environment: prod)
+        │
+        ├─ ⏸ Required Reviewer gibt frei (G10)
+        ├─ Änderungserkennung gegen die auf PROD laufende Version
+        ├─ dieselben Artefakte, nichts wird neu gebaut
+        ├─ Smoke-Tests + Umgebungsprüfungen (G11)
+        └─ Prüfsummenvergleich staging ↔ prod
+```
+
+Ein Push auf `main` löst nichts davon aus. Es gibt in keinem der drei Workflows
+einen `push`-Trigger auf einen Branch.
+
+### 11.1 Warum zwei Workflows statt einem
+
+`deploy.yaml` weiss, **wie** man deployt, und ist für beide Umgebungen
+identisch. `promote.yaml` weiss, **ob** man nach prod deployen darf. Die
+Trennung hält die Bedingungen aus der Deployment-Mechanik heraus: eine neue
+Bedingung ändert `promotion-gates.sh`, nicht den Deploy-Pfad, über den auch
+staging läuft.
+
+## 12. Teil 1 – Schutz der Umgebung prod
+
+Einmalig einzurichten, über die Weboberfläche oder `gh`:
+
+```bash
+# Environments anlegen (idempotent; sync-github-env.sh macht das auch)
+gh api --method PUT "repos/{owner}/{repo}/environments/staging"
+
+# prod: Freigabe durch eine Person + nur Tags v* dürfen deployen
+gh api --method PUT "repos/{owner}/{repo}/environments/prod" \
+  -f "wait_timer=0" \
+  -F "prevent_self_review=false" \
+  -f "reviewers[][type]=User" -F "reviewers[][id]=<user-id>" \
+  -F "deployment_branch_policy[protected_branches]=false" \
+  -F "deployment_branch_policy[custom_branches]=true"
+
+# Die Tag-Regel selbst
+gh api --method POST \
+  "repos/{owner}/{repo}/environments/prod/deployment-branch-policies" \
+  -f "name=v*" -f "type=tag"
+```
+
+| Einstellung | Wert | Wofür |
+| --- | --- | --- |
+| Required reviewers | mindestens eine Person | G10. Der Deploy-Job nach prod wartet |
+| Deployment tag rule | `v*`, Typ **tag** | Nur Läufe, die auf einem Release-Tag starten, dürfen prod deployen. Deckt Hotfix-Tags wie `v1.2.1` mit ab, weil die Regel auf das Muster und nicht auf den Branch sieht |
+| `prevent_self_review` | `false` | Ein-Personen-Projekt. In einem Team wäre das `true`, und das ist die ehrlichere Variante des Vier-Augen-Prinzips |
+
+> **Wichtig:** Weil die Regel den **Ref des Laufs** filtert, muss die Promotion
+> mit `--ref v<version>` gestartet werden, nicht von `main`. Gate G0 prüft das
+> vorab und nennt das richtige Kommando im Fehlertext, damit man nicht auf eine
+> nichtssagende GitHub-Meldung läuft.
+
+Nichts davon ist im Workflow verdrahtet: `deploy.yaml` enthält keine IP, keinen
+Bucket und keine Instanz-ID. Alles kommt aus den Variablen des Environments.
+
+## 13. Secrets-Konzept pro Umgebung
+
+Ergänzung zu Abschnitt 2, der das für eine Umgebung beschreibt.
+
+| Wert | Wo er liegt | Warum dort |
+| --- | --- | --- |
+| `ENVIRONMENT`, `AWS_REGION`, `INSTANCE_ID`, `ARTIFACTS_BUCKET`, `FRONTEND_BUCKET`, `CONSOLE_URL`, `VERSION_URL`, `ENV_URL`, `PLAY_URL` | **Environment Variables**, je Umgebung, **gleiche Namen** | Unterscheiden sich pro Umgebung und sind nicht geheim: öffentliche Adressen und Ressourcennamen. Im Log sichtbar zu sein ist beim Debuggen ein Vorteil. Gleiche Namen ⇒ ein Deploy-Job für beide Umgebungen |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | **Repository Secrets** – solange beide Umgebungen im selben Learner-Lab-Konto liegen | Sie sind für beide Umgebungen identisch, weil es ein Konto ist. Doppelt gepflegt heisst doppelt vergessen |
+| dieselben drei, **ausserhalb** des Learner Labs | **Environment Secrets**, je Umgebung getrennt | Sobald prod ein eigenes Konto oder eine eigene Rolle hat, gehören sie dorthin. Dann kann ein Job mit `environment: staging` prod nicht einmal erreichen – die Trennung ist dann technisch statt per Konvention |
+| SSH-Schlüssel | **gar nicht in GitHub** | Es gibt keinen. Deployments laufen über SSM, prod hat kein Key Pair und die Modul-Validierung lässt für prod auch keines zu |
+| Terraform-State | **gar nicht in GitHub** | Enthält jedes Attribut jeder Ressource. Liegt lokal, `infra/.gitignore` hält ihn draussen |
+| `terraform.tfvars` | **gar nicht in GitHub** | Kontospezifisch, kann die eigene IP enthalten |
+
+**Was ist hier wirklich geheim?** Nur die drei AWS-Werte. Alles andere ist
+entweder öffentlich (die Spiel-URL steht im Frontend jedes Besuchers) oder ein
+Bezeichner ohne Zugriffswirkung (eine Instanz-ID nützt ohne Credentials
+niemandem). Mehr als nötig als Secret zu markieren klingt vorsichtig, macht
+aber jedes Log unlesbar und verleitet dazu, Secrets doch auszugeben.
+
+**Secrets nie ausgeben** – auch nicht umgewandelt. GitHub maskiert den exakten
+Wert; base64-kodiert, umgedreht oder in zwei Hälften zerlegt rutscht er durch.
+`env-check.yaml` gibt deshalb ausschliesslich Variablen aus. Ob ein Secret
+gesetzt ist, beantwortet `gh secret list --env prod` – Namen, nie Werte.
+
+### 13.1 Die Variablen nach einem `terraform apply` nachziehen
+
+Nach einem destroy/apply sind Elastic IP, beide Bucket-Namen und die Instanz-ID
+neu, und alle URLs leiten sich davon ab – also **alle neun Variablen**:
+
+```bash
+ops/sync-github-env.sh staging --dry-run   # erst anschauen
+ops/sync-github-env.sh staging             # dann schreiben
+```
+
+Vergessen kann man keine: die Liste existiert genau einmal, im Terraform-Output
+`github_variables`, und beide Umgebungen werden von demselben Code gefüllt. Die
+verbleibende Gefahr ist, das Skript auf die falsche Umgebung zu richten – und
+dagegen vergleicht es den `environment`-Output des States mit dem Argument und
+bricht bei Abweichung ab.
+
+## 14. Abgelaufene Learner-Lab-Credentials bei später Freigabe
+
+Die Frage des Auftrags: Die Freigabe für prod kann Stunden oder Tage nach dem
+staging-Deployment erfolgen. Die Credentials sind dann längst abgelaufen.
+
+**Das ist kein Fehler, sondern der Normalfall**, und die Pipeline ist dafür
+gebaut:
+
+1. **Der Ablauf schadet nichts.** Der Promotion-Lauf holt die Credentials erst,
+   wenn der Deploy-Job nach der Freigabe startet – nicht beim Start des Laufs.
+   Ein wartender Lauf hält keine Zugangsdaten.
+2. **Vor dem Freigabeklick: Credentials erneuern.**
+
+   ```bash
+   # Learner Lab → AWS Details → AWS CLI → Werte kopieren
+   gh secret set AWS_ACCESS_KEY_ID
+   gh secret set AWS_SECRET_ACCESS_KEY
+   gh secret set AWS_SESSION_TOKEN
+   ```
+
+   `gh secret set` ohne `--body` fragt den Wert interaktiv ab: er landet weder
+   in der Shell-History noch in einer Datei.
+3. **Die Instanzen laufen wieder?** Eine beendete Lab-Session stoppt sie.
+
+   ```bash
+   aws ec2 start-instances --instance-ids "$(terraform -chdir=infra/envs/prod output -raw instance_id)"
+   ```
+
+   Die Elastic IP bleibt, die Adressen stimmen also weiterhin.
+4. **Läuft die Freigabe ins Leere, weil zu lange gewartet wurde** (GitHub
+   verwirft wartende Deployments nach 30 Tagen), ist nichts verloren:
+   `promote.yaml --ref v<version>` neu starten. Die Gates laufen erneut – und
+   das ist gut so, denn sie prüfen den Zustand von *jetzt*.
+
+**Warum das nicht schlimmer ist, als es klingt:** die Gates sind absichtlich
+unmittelbar vor der Freigabeanfrage angesiedelt und nicht beim
+staging-Deployment. G6 (staging läuft diese Version) und G7 (Smoke-Tests jetzt
+grün) würden eine Umgebung, die in der Zwischenzeit gestoppt oder abgebaut
+wurde, sofort melden. Abgelaufene Credentials führen damit zu einem roten Gate,
+nie zu einem halben Deployment.
+
+Dauerhaft lösen liesse sich das nur ausserhalb des Learner Labs, mit OIDC statt
+statischer Schlüssel – beschrieben in Abschnitt 2.6. Dann gibt es nichts mehr
+abzulaufen, weil der Lauf sich im Moment des Deployments selbst ausweist.
+
+## 15. Teil 2 – Smoke-Tests und Umgebungsprüfungen
+
+Nach **jedem** Deployment, auf staging wie auf prod, in `deploy.yaml`:
+
+| Schritt | Skript | Frage |
+| --- | --- | --- |
+| Smoke-Tests | `.github/scripts/smoke-test.sh` | Liefert diese Umgebung gerade die Version, die wir eben deployt haben? |
+| Umgebungsprüfungen | `.github/scripts/environment-checks.sh` | Hat diese Umgebung die Eigenschaften, die ihre Zeile in der Umgebungsmatrix verspricht? |
+
+Die sieben Smoke-Tests:
+
+1. `/env` meldet die erwartete Umgebung
+2. `/version` meldet die erwartete Version
+3. Die Web-Konsole antwortet
+4. Das Frontend ist erreichbar
+5. `version.json` des Frontends meldet die erwartete Version
+6. `config.js` der Infrastruktur ist nach dem Sync noch da
+7. `config.js` nennt die erwartete Umgebung
+
+Die erste Prüfung ist nicht „läuft es", sondern „welche Umgebung ist das". Ein
+Smoke-Test, der gegen die falsche Box grün wird, ist schlimmer als gar keiner,
+und `/env` schliesst das für eine Anfrage aus.
+
+Alle Prüfungen sind GETs – sie verändern nichts. Jede URL kommt aus den
+Variablen der Umgebung. Eine rote Prüfung lässt den Job fehlschlagen.
+
+Der Report der Umgebungsprüfungen wird als Artefakt
+`environment-checks-<umgebung>-<version>` abgelegt. Er enthält bereits
+Zeilen mit ➖: Punkte, die ohne AWS-Zugangsdaten von aussen nicht prüfbar sind
+(SSH geschlossen, IMDSv2, Volume-Verschlüsselung). Sie sind ausgewiesen statt
+weggelassen – **Auftrag 450-2** füllt sie.
+
+## 16. Teil 3 – Promotion nach prod
+
+```bash
+# 1. Abnahme auf staging ist erfolgt und protokolliert (Auftrag 450-2)
+# 2. Promotion starten – AUF DEM TAG, nicht auf main
+gh workflow run promote.yaml --ref v1.3.0 \
+   -f acceptance_url=https://github.com/lohd4/450-tictactest-mvk/issues/42
+
+# 3. Gates ansehen, dann im GitHub-UI freigeben
+gh run watch
+```
+
+| Forderung des Auftrags | Wie erfüllt |
+| --- | --- |
+| prod erhält Jar und Frontend-Archiv genau des freigegebenen Releases | `deploy-backend.sh`/`deploy-frontend.sh` laden die Assets des Releases `v<version>`. Es wird nirgends gebaut |
+| Nachweis „dieselbe Datei wie auf staging" | Job `proof` in `promote.yaml` vergleicht die SHA-256 beider Artefakte und schreibt die Tabelle in die Zusammenfassung des Laufs |
+| Änderungserkennung gegen die auf prod laufende Version | `detect-changes.sh <tag> <running>`; `running` kommt aus `/version` der Zielumgebung |
+| Gates vor dem Deployment | Job `gates` läuft vor dem Job `deploy`, der auf die Freigabe wartet |
+| Die freigebende Person findet das Testprotokoll | G9: Link aus der Workflow-Eingabe oder aus den Release-Notes, sichtbar in der Zusammenfassung |
+| Smoke-Tests und Umgebungsprüfungen nach dem Deployment | Teil von `deploy.yaml`, also für prod genauso wie für staging |
+| Keine parallelen Deployments in dieselbe Umgebung | `concurrency: deploy-${{ inputs.environment }}`, `cancel-in-progress: false` |
+| Parallele Deployments in **verschiedene** Umgebungen erlaubt | Die Umgebung steht im Gruppennamen, also sind es verschiedene Gruppen |
+
+### 16.1 Manuelles Deployment einer bestimmten Version
+
+```bash
+gh workflow run deploy.yaml -f environment=staging -f version=1.2.0
+gh workflow run deploy.yaml --ref v1.2.0 -f environment=prod -f version=1.2.0
+```
+
+Für prod gelten dabei dieselben Regeln: die Tag-Regel des Environments verlangt
+einen `v*`-Ref, die Freigabe wird angefragt, und der Schritt „Refuse rejected
+releases on prod" weist einen als Pre-Release markierten Release ab. Ein
+abgelehnter Release erreicht prod also auch auf diesem Weg nicht.
+
+Was ein manuelles Deployment **nicht** durchläuft, sind die Gates G0–G9. Das
+ist Absicht: es ist der Rollback- und Reparaturweg, und der muss auch
+funktionieren, wenn staging gerade kaputt ist. Was dabei nicht umgangen werden
+kann, ist die Freigabe und die Ablehnungsregel – die beiden Dinge, die
+verhindern, dass ungeprüfter Code vor echten Spielenden landet.
+
+### 16.2 Abgelehnter Release
+
+Fällt ein Release bei der Abnahme durch, wird er **als Pre-Release markiert**:
+
+```bash
+gh release edit v1.3.0 --prerelease \
+  --notes-file - <<'NOTES'
+Bei der Abnahme auf staging durchgefallen: <Begründung, Link zum Protokoll>.
+Dieser Release wird nicht nach prod befördert.
+NOTES
+```
+
+Warum dieser Mechanismus: er ist an einer Stelle sichtbar, die jeder kennt, er
+ist maschinenlesbar, er lässt sich nicht aus Versehen setzen, und er ist
+reversibel, falls die Ablehnung ein Irrtum war. prod bleibt auf seiner alten
+Version; der nächste freigegebene Release erhält durch die Änderungserkennung
+gegen die *laufende* Version automatisch auch die Änderungen des übersprungenen
+Releases.
+
+## 17. Teil 4 – Hotfix-Weg
+
+### 17.1 Die vier Vermutungen aus Auftrag 324-1, überprüft
+
+| Frage | Befund | Konsequenz |
+| --- | --- | --- |
+| Erzeugt `release.yaml` auch einen Release, wenn der Tag nicht auf `main` liegt? | **Ja.** Der Trigger ist `push: tags: v*` – branch-unabhängig – und der Job checkt den Tag aus. Einzige Hürde: `release-notes.sh` liest den CHANGELOG-Abschnitt **aus dem getaggten Commit**. Fehlt er, scheitert der Release | Der Changelog-Eintrag muss auf dem Hotfix-Branch ergänzt werden, **bevor** getaggt wird. Steht in der Anleitung unten als eigener Schritt |
+| Mit welchem Tag vergleicht die Änderungserkennung? | **Früher falsch.** Sie nahm den Tag davor in Versionsreihenfolge. Für `v1.2.1` war das zufällig `v1.2.0` – richtig. Aber eine spätere Promotion von `v1.3.0` hätte gegen `v1.2.1` verglichen und den Hotfix als *zurückgenommen* gesehen | **Behoben.** `detect-changes.sh` vergleicht jetzt gegen die Version, die in der **Zielumgebung** läuft. Damit verschwindet die ganze Klasse von Tag-Reihenfolge-Fehlern |
+| Welcher Release ist danach „Latest"? | **Früher falsch.** `action-gh-release` markiert ohne `make_latest` den zuletzt erstellten Release – also `v1.2.1`, obwohl `v1.3.0` neuer ist | **Behoben.** `release.yaml` berechnet `make_latest` aus `git tag --sort=version:refname`: nur die höchste Version wird „Latest" |
+| Spielt das für das Deployment eine Rolle? | **Nicht für das Deployment** – es lädt immer `releases/download/v<version>/…`, nie „latest". Aber für jeden Menschen und jedes Skript, das auf der Release-Seite landet | Trotzdem behoben, weil „Latest" sonst dauerhaft falsch wäre |
+| Was steht im Changelog? | Der Hotfix braucht einen eigenen Abschnitt `## 1.2.1`. Beim Merge zurück nach `main` kollidiert er mit `## Unreleased` | Konflikt beim Merge erwartet und in der Anleitung eingeplant: beide Abschnitte behalten, `1.2.1` unter `Unreleased` einsortieren |
+
+### 17.2 Notfall-Anleitung: Hotfix nach prod
+
+Ausgangslage: auf prod läuft `v1.2.0`. Auf staging steht `v1.3.0` in der
+Abnahme, `main` hat weitere Commits. Auf prod ist ein Fehler aufgetreten.
+
+> **Vorher entscheiden: Rollback oder Hotfix?** Ist die Vorversion betroffen?
+> Nein ⇒ Rollback, er ist schneller und sicherer
+> ([docs/environments.md](environments.md), Szenario D). Nur wenn ein Rollback
+> nicht hilft, geht es hier weiter.
+
+```bash
+# 1. Vom Stand, DER AUF PROD LÄUFT – nicht von main
+curl -s "$PROD_VERSION_URL"          # z. B. 1.2.0, verifizieren statt annehmen
+git fetch --all --tags
+git switch --detach v1.2.0
+git switch -c hotfix/v1.2.1
+
+# 2. ZUERST der Test, der den Fehler zeigt. Er muss JETZT fehlschlagen.
+#    Ohne diesen Schritt weiss niemand, ob der Fix etwas behoben hat.
+#    (Testkonzept §3.3: Regressionstest)
+./gradlew test        # rot – genau das ist der Nachweis
+
+# 3. Fix. So klein wie möglich: nichts, was nicht zum Fehler gehört.
+./gradlew test e2eTest        # jetzt grün
+
+# 4. CHANGELOG.md: Abschnitt "## 1.2.1" ergänzen.
+#    Ohne ihn bricht release-notes.sh den Release-Workflow ab.
+
+# 5. Taggen und pushen – der Tag liegt NICHT auf main, das ist in Ordnung
+git add -A && git commit -m "Fix <Fehler> (Hotfix 1.2.1)"
+git push -u origin hotfix/v1.2.1
+git tag -a v1.2.1 -m "Hotfix 1.2.1"
+git push origin v1.2.1
+```
+
+Der Release-Workflow baut, testet und veröffentlicht `v1.2.1`, markiert ihn
+**nicht** als Latest (weil `v1.3.0` höher ist) und deployt ihn nach **staging**
+– womit staging vorübergehend den Hotfix-Stand fährt.
+
+```bash
+# 6. Auf staging prüfen, dass der Fehler weg ist. Dann nach prod:
+gh workflow run promote.yaml --ref v1.2.1 -f acceptance_url=<link>
+# Gates laufen, Freigabe erteilen.
+```
+
+prod vergleicht gegen seine laufende `1.2.0` und bekommt **genau die Änderungen
+des Hotfix** – nichts aus `main`, nichts aus `v1.3.0`. Das ist die direkte
+Folge davon, dass der Branch von `v1.2.0` ausgeht und die Änderungserkennung
+die laufende Version fragt.
+
+```bash
+# 7. Den Fix zurück auf main – sonst ist er in 1.3.0 wieder weg
+git switch main && git pull
+git merge --no-ff hotfix/v1.2.1
+#    Konflikt in CHANGELOG.md erwartet: 1.2.1-Abschnitt behalten UND den
+#    Unreleased-Abschnitt behalten.
+./gradlew test e2eTest
+git push
+
+# 8. staging zurück auf den Stand, der dort in der Abnahme war
+gh workflow run deploy.yaml -f environment=staging -f version=1.3.0
+```
+
+> **Schritt 8 nicht vergessen.** Nach Schritt 5 fährt staging den Hotfix, nicht
+> den Release in Abnahme. Jede Abnahme von `v1.3.0`, die zwischen Schritt 5 und
+> Schritt 8 stattfindet, prüft den falschen Stand.
+
+**Nach dem Hotfix prüfen:**
+
+- `curl $PROD_VERSION_URL` → `1.2.1`
+- `curl $STAGING_VERSION_URL` → `1.3.0` (oder neuer)
+- Auf der Release-Seite ist `v1.3.0` als „Latest" markiert, nicht `v1.2.1`
+- `git log --oneline main | grep <fix>` findet den Fix auf `main`
+
+## 18. Teil 5 – Nachweis der fünf Fälle
+
+> **Status: offen.** Die fünf Fälle brauchen zwei laufende AWS-Umgebungen und
+> gültige Learner-Lab-Credentials. Code und Pipeline stehen; die Läufe müssen
+> noch durchgeführt und hier verlinkt werden. Die Abnahmeprotokolle zu Fall 1
+> und 2 entstehen in Auftrag 450-2.
+
+Pro Fall auszufüllen:
+
+| Fall | Was zu zeigen ist | staging vorher → nachher | prod vorher → nachher | Workflow-Lauf |
+| --- | --- | --- | --- | --- |
+| **1 Normale Promotion** | Release → staging → Abnahme → Freigabe → prod. Auf prod läuft dieselbe Datei wie auf staging (Prüfsummen aus dem Job `proof`) | → | → | |
+| **2 Abgelehnter Release und Überspringen** | Release fällt durch, prod bleibt alt. Der nächste freigegebene Release bringt prod **alle** Änderungen seit seiner laufenden Version (`compared_with` in der Zusammenfassung zeigt die prod-Version, nicht den Vorgänger-Tag) | → | → | |
+| **3 Fehlgeschlagenes Gate** | Smoke-Test auf staging provoziert rot machen (z. B. `systemctl stop tictactest` über SSM). `promote.yaml` bricht bei G7 ab, es wird **keine** Freigabe angefragt | → | unverändert | |
+| **4 Hotfix** | Während `v1.3.0` in Abnahme ist und `main` weitere Commits hat: `v1.2.1` erreicht prod mit **nur** dem Fix; danach ist der Fix auf `main` und im nächsten Release | 1.3.0 → 1.2.1 → 1.3.0 | 1.2.0 → 1.2.1 | |
+| **5 Rollback auf prod** | `deploy.yaml -f environment=prod -f version=<alt>`; die Änderungserkennung erkennt die Rückwärtsbewegung und deployt beide Hälften | unverändert | → | |
+
+Für Fall 3 eignet sich am besten, den Dienst auf staging gezielt zu stoppen –
+das macht genau eine Prüfung rot und ist in einem Kommando rückgängig:
+
+```bash
+aws ssm send-command --instance-ids "$STAGING_INSTANCE_ID" \
+  --document-name AWS-RunShellScript \
+  --parameters 'commands=["systemctl stop tictactest"]'
+# ... promote.yaml starten, G7 scheitert ...
+aws ssm send-command --instance-ids "$STAGING_INSTANCE_ID" \
+  --document-name AWS-RunShellScript \
+  --parameters 'commands=["systemctl start tictactest"]'
+```
+
+## 19. Spickzettel (zwei Umgebungen)
+
+```bash
+# Infrastruktur
+terraform -chdir=infra/envs/staging plan
+terraform -chdir=infra/envs/prod apply
+ops/sync-github-env.sh staging          # Outputs -> GitHub Environment
+ops/sync-github-env.sh prod
+
+# Was läuft wo?
+curl -s "$(terraform -chdir=infra/envs/staging output -raw version_url)"
+curl -s "$(terraform -chdir=infra/envs/prod    output -raw version_url)"
+curl -s "$(terraform -chdir=infra/envs/prod    output -raw env_url)"
+gh workflow run env-check.yaml -f environment=prod     # Variablen ansehen
+
+# Release (landet automatisch auf staging)
+git tag -a v1.3.0 -m "Release 1.3.0" && git push origin v1.3.0
+
+# Promotion nach prod – auf dem Tag starten!
+gh workflow run promote.yaml --ref v1.3.0 -f acceptance_url=<link>
+
+# Release ablehnen
+gh release edit v1.3.0 --prerelease
+
+# Gezielt deployen / Rollback
+gh workflow run deploy.yaml -f environment=staging -f version=1.2.0
+gh workflow run deploy.yaml --ref v1.2.0 -f environment=prod -f version=1.2.0
+
+# Nach einer neuen Lab-Session
+gh secret set AWS_ACCESS_KEY_ID
+gh secret set AWS_SECRET_ACCESS_KEY
+gh secret set AWS_SESSION_TOKEN
+aws ec2 start-instances --instance-ids "$(terraform -chdir=infra/envs/prod output -raw instance_id)"
 ```

@@ -82,6 +82,26 @@ jobs:
           (cd build/libs && sha256sum "tictactest-${VERSION}.jar" > "tictactest-${VERSION}.jar.sha256")
           (cd build/frontend && sha256sum "tictactest-frontend-${VERSION}.zip" > "tictactest-frontend-${VERSION}.zip.sha256")
 
+      # Is this tag the newest version that exists, or an older one that was
+      # created later? A hotfix v1.2.1 is cut from the commit prod runs, so it
+      # is tagged AFTER v1.3.0 but is an older version. Without this,
+      # action-gh-release marks the most recently created release as "Latest"
+      # and everything that reads "latest" - a human, a script, a rebuilt
+      # instance - would get the hotfix instead of the newest release.
+      - name: Is this the latest version?
+        id: latest
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          highest=$(git tag --list 'v*' --sort=version:refname | tail -1)
+          if [ "$highest" = "$TAG" ]; then
+            echo "make_latest=true" >> "$GITHUB_OUTPUT"
+            echo "$TAG is the highest version - marking it as Latest"
+          else
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            echo "$highest is newer than $TAG (hotfix?) - NOT marking $TAG as Latest"
+          fi
+
       - name: Extract changelog section for this version
         id: notes
         env:
@@ -95,6 +115,7 @@ jobs:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: TicTacTest ${{ steps.tag.outputs.tag }}
           body_path: release-notes.md
+          make_latest: ${{ steps.latest.outputs.make_latest }}
           fail_on_unmatched_files: true
           files: |
             build/libs/tictactest-${{ steps.tag.outputs.version }}.jar
@@ -102,14 +123,19 @@ jobs:
             build/frontend/tictactest-frontend-${{ steps.tag.outputs.version }}.zip
             build/frontend/tictactest-frontend-${{ steps.tag.outputs.version }}.zip.sha256
 
-  # The release is published; now put it into the environment. Calling the
-  # deploy workflow (rather than letting a `release:` event start it) avoids
-  # the rule that events raised by GITHUB_TOKEN do not trigger workflows, and
-  # keeps one definition of "how to deploy" that the manual rollback path
-  # (workflow_dispatch on Deploy) uses too.
-  deploy:
+  # The release is published; now put it into STAGING - never anywhere else.
+  # Every release lands on staging automatically and immediately; prod is
+  # reached only through Promote to prod, which runs the gates and asks a
+  # reviewer. That split is the whole of Auftrag 324-3 in two job definitions.
+  #
+  # Calling the deploy workflow (rather than letting a `release:` event start
+  # it) avoids the rule that events raised by GITHUB_TOKEN do not trigger
+  # workflows, and keeps one definition of "how to deploy" that the promotion
+  # and the manual rollback path (workflow_dispatch on Deploy) use too.
+  deploy-staging:
     needs: release
     uses: ./.github/workflows/deploy.yaml
     with:
+      environment: staging
       version: ${{ needs.release.outputs.version }}
     secrets: inherit

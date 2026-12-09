@@ -10,7 +10,50 @@ GitHub-Release-Notes übernommen – er muss **vor** dem Taggen aktualisiert sei
 
 ## Unreleased
 
-_Noch keine Änderungen seit dem letzten Release._
+### Added
+
+- **Zwei Cloud-Umgebungen aus einer Beschreibung.** Die Infrastruktur liegt als
+  Modul in `infra/modules/tictactest/` und wird von `infra/envs/staging/` und
+  `infra/envs/prod/` mit je eigenem State instanziert. Ein `terraform destroy`
+  auf staging kann prod nicht berühren. Die bestehende Umgebung wurde über
+  `moved`-Blöcke zu staging, ohne ihre URL zu verlieren.
+- **Promotion nach prod mit Freigabe.** Ein Release landet weiterhin automatisch
+  auf staging. Nach prod führt nur `promote.yaml`: erst die Gates aus
+  Testkonzept §5.7, dann die Freigabe durch eine Person, dann dieselben
+  Artefakte wie auf staging – nachgewiesen über SHA-256.
+- **Smoke-Tests und Umgebungsprüfungen nach jedem Deployment**, auf staging wie
+  auf prod. Der Report der Umgebungsprüfung wird als Artefakt abgelegt.
+- **Hotfix-Weg** als Schritt-für-Schritt-Anleitung in
+  [docs/deployment.md](docs/deployment.md), inklusive Regressionstest zuerst.
+- **Neuer Endpunkt `/env`** meldet im Klartext, welche Umgebung antwortet. Das
+  Frontend zeigt ausserhalb von prod ein gelbes Band mit dem Umgebungsnamen;
+  der Unterschied kommt aus der Konfiguration, nicht aus dem Release-Artefakt.
+- **prod ist geschützt:** kein SSH (von der Modul-Validierung erzwungen),
+  `disable_api_termination`, Buckets ohne `force_destroy`, Versionierung auf
+  dem Frontend-Bucket.
+
+### Changed
+
+- **Die Änderungserkennung vergleicht mit der Version, die in der Zielumgebung
+  läuft**, statt mit dem vorherigen Release-Tag. Damit erhält prod nach einem
+  übersprungenen Release alle seither aufgelaufenen Änderungen, und ein
+  Hotfix-Tag wird nicht mehr als Rücknahme des neueren Releases gelesen.
+- `ops/sync-github-env.sh` erwartet jetzt die Umgebung als Argument und
+  schreibt in das GitHub Environment gleichen Namens. Es bricht ab, wenn der
+  Terraform-State eine andere Umgebung meldet als die Kommandozeile.
+
+### Fixed
+
+- Ein Hotfix-Release wird auf GitHub nicht mehr fälschlich als "Latest"
+  markiert. `release.yaml` setzt `make_latest` nur noch für die höchste
+  Version.
+
+### Removed
+
+- `infra/terraform.tfstate`, `terraform.tfstate.backup`, `tfplan` und
+  `frontend/config.js` sind nicht mehr eingecheckt. Sie waren versehentlich
+  committet worden, obwohl `infra/.gitignore` sie ausschliesst; ein State
+  gehört nicht ins Repository.
 
 ## 1.2.0 - 2026-11-25
 
