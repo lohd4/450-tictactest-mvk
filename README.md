@@ -6,9 +6,9 @@ Release-Prozess und als Web-App in der Cloud spielbar.
 ## 🎮 Jetzt spielen
 
 <!-- play-url:start -->
-> ### ▶ [Jetzt spielen](http://tictactest-frontend-1dead7af5e1136442f92fe8362.s3-website-us-east-1.amazonaws.com)
+> ### ▶ [Jetzt spielen](http://tictactest-prod-frontend-0c5bd19bd89a64aec67417c23e.s3-website-us-east-1.amazonaws.com)
 >
-> Web-Konsole: <http://100.57.214.23/version> meldet die laufende Backend-Version.
+> Web-Konsole: <http://3.222.138.182/version> meldet die laufende Backend-Version.
 <!-- play-url:end -->
 
 Du bist `X`, der Computer (`GreedyPlayer`) ist `O`. Zug eingeben heisst: Feldnummer

@@ -663,9 +663,31 @@ mv infra/terraform.tfstate.backup infra/envs/staging/terraform.tfstate.backup
 # 2. Provider für das neue Root-Modul laden
 terraform -chdir=infra/envs/staging init
 
-# 3. ANSCHAUEN, nicht anwenden
-terraform -chdir=infra/envs/staging plan
+# 3. ANSCHAUEN, nicht anwenden.
+#    -refresh=false ist hier Pflicht, nicht Geschmackssache - siehe unten.
+terraform -chdir=infra/envs/staging plan -refresh=false -out=tfplan
 ```
+
+> **Warum `-refresh=false` und nicht `-minimal-refresh`?**
+> Abschnitt 3.1 in [docs/deployment.md](./deployment.md) erklärt, dass die SCP
+> des Learner Lab `s3:GetBucketObjectLockConfiguration` verbietet und
+> `-minimal-refresh` diesen Aufruf normalerweise überspringt. Für **diese**
+> Migration genügt das nicht: `-minimal-refresh` überspringt das Refresh nur
+> für Objekte, deren Konfiguration sich seit dem letzten Apply nicht geändert
+> hat. Der Umbau fügt über `default_tags` aber `Environment = staging` hinzu –
+> und das ändert die Konfiguration **jeder** Ressource, die Buckets
+> eingeschlossen. Terraform liest sie deshalb doch, und der Plan bricht ab:
+>
+> ```
+> Error: reading S3 Bucket (tictactest-artifacts-…) object lock configuration:
+>     api error AccessDenied: … s3:GetBucketObjectLockConfiguration …
+> ```
+>
+> `-refresh=false` schaltet das Refresh ganz ab und vergleicht Konfiguration
+> gegen State. Genau das will man bei einer Migration ohnehin: es geht um
+> Adressen im State, nicht um Drift in AWS. Nach dem Apply stimmen
+> Konfiguration und State wieder überein, und der Alltag läuft weiter mit
+> `-minimal-refresh`.
 
 ### Was `terraform plan` zeigt – und warum
 
@@ -688,12 +710,25 @@ stehen im Repository, laufen auf jeder Maschine gleich und werden im Pull
 Request mitgelesen. `terraform state mv` ist ein Kommando auf einem Laptop, das
 hinterher niemand mehr nachvollziehen kann.
 
-**2. Zwei Neuerstellungen, bewusst in Kauf genommen.**
+**2. Fünf Neuerstellungen, bewusst in Kauf genommen.**
+
+Gemessener Plan vom 2026-12-16: **5 to add, 4 to change, 5 to destroy.** Zwei
+Ressourcen werden aus eigenem Antrieb ersetzt, drei weitere nur, weil sie an
+den ersetzten hängen.
 
 | Ressource | Warum ersetzt | Warum vertretbar |
 | --- | --- | --- |
 | `aws_security_group.console` | `name_prefix` wird von `tictactest-console-` zu `tictactest-staging-console-`. Der Name einer Security Group ist unveränderlich. | `create_before_destroy = true` ist gesetzt: die neue Gruppe existiert, bevor die alte verschwindet. Keine Lücke, keine Adressänderung. |
-| `aws_instance.console` | `user_data` hat sich geändert (neuer `/env`-Endpunkt, `server_tokens off`), und `user_data_replace_on_change = true` ersetzt die Instanz, statt die Änderung stillschweigend zu ignorieren. | Die **Elastic IP bleibt** – Konsolen-URL und `config.js` ändern sich nicht. Die Instanz ist absichtlich zustandslos: welche Version läuft, steht im Artefakt-Bucket und wird vom Deployment gesetzt, nicht von der Infrastruktur. |
+| `aws_instance.console` | **Zwei** Gründe, beide unabhängig hinreichend: `user_data` hat sich geändert (neuer `/env`-Endpunkt, `server_tokens off`) bei `user_data_replace_on_change = true`, **und** `data.aws_ami.al2023` löst inzwischen auf ein neueres Amazon Linux 2023 auf (`ami-062caee4b7b602eb0` → `ami-0590dd8431f7aba1d`). | Die **Elastic IP bleibt** – Konsolen-URL und `config.js` ändern sich nicht. Die Instanz ist absichtlich zustandslos: welche Version läuft, steht im Artefakt-Bucket und wird vom Deployment gesetzt, nicht von der Infrastruktur. |
+| `aws_vpc_security_group_ingress_rule.http` | Hängt an der Security Group: deren neue `id` ist `forces replacement`. | Eine Regel ist reine Konfiguration, es geht nichts verloren. |
+| `aws_vpc_security_group_egress_rule.all` | Dito. | Dito. |
+| `aws_eip_association.console` | Hängt an der Instanz: deren neue `instance_id` ist `forces replacement`. | Die **Allocation** (`aws_eip.console`) wird nur in-place aktualisiert. Die Adresse `100.57.214.23` bleibt, nur die Zuordnung wird neu geknüpft. |
+
+> **Der AMI-Wechsel ist eine eigene Lehre.** `data.aws_ami` mit
+> `most_recent = true` ist eine bewegliche Quelle: dieselbe Konfiguration
+> plant an verschiedenen Tagen verschieden. Hier war das harmlos, weil die
+> Instanz ohnehin ersetzt wurde. Wer das nicht will, pinnt die AMI-ID über eine
+> Variable – um den Preis, Sicherheitsupdates von Hand nachziehen zu müssen.
 
 **Folge, die man kennen muss:** die ersetzte Instanz startet **ohne
 Applikation** (`initial_version` ist `null`). `/version` liefert bis zum
@@ -730,26 +765,98 @@ Dokumentiert statt stillschweigend gelöst.
 ### Anwenden
 
 ```bash
-terraform -chdir=infra/envs/staging apply     # Plan nochmals lesen, dann yes
-terraform -chdir=infra/envs/staging plan      # muss jetzt "No changes" sagen
-ops/sync-github-env.sh staging                # Outputs -> GitHub Environment
+terraform -chdir=infra/envs/staging apply tfplan          # den gelesenen Plan
+terraform -chdir=infra/envs/staging plan -minimal-refresh # muss "No changes" sagen
+ops/sync-github-env.sh staging                            # Outputs -> Environment
 ```
 
 Die `moved`-Blöcke sind nach dem ersten erfolgreichen Apply wirkungslos. Sie
 bleiben trotzdem stehen: sie kosten nichts und dokumentieren, woher die
 Ressourcen kommen.
 
+> ### Was beim echten Apply passiert ist – und was man daraus lernt
+>
+> Das Apply am 2026-12-16 ist **mittendrin abgebrochen**, und der Zustand
+> danach war schlechter als „nichts passiert":
+>
+> ```
+> module.tictactest.aws_instance.console: Destruction complete after 31s
+> Error: reading S3 Bucket (tictactest-artifacts-…) object lock configuration:
+>     api error AccessDenied: … s3:GetBucketObjectLockConfiguration …
+> ```
+>
+> Die alte Instanz war **gelöscht**, die neue noch **nicht angelegt** – staging
+> war down. Ursache ist derselbe verbotene Aufruf wie oben, diesmal aber nicht
+> beim Refresh, sondern **nach** dem Update: Der Provider schreibt die Tags
+> (`PutBucketTagging` ist erlaubt und hat funktioniert) und liest die Ressource
+> danach zurück. Dieser Read ist verboten, Terraform wertet ihn als Fehler und
+> startet keine weiteren Operationen mehr – die Instanz-Erstellung kam nie dran.
+>
+> **Wichtig und nicht offensichtlich:** der Fehler bedeutet *nicht*, dass die
+> Änderung nicht angekommen ist. In AWS trugen beide Buckets danach
+> `Environment = staging`, und Terraform hatte die neuen Attribute auch in den
+> State geschrieben. Es gibt also nichts zu reparieren – nur weiterzumachen.
+>
+> **Vorgehen nach so einem Abbruch:** nicht in Panik den State anfassen, sondern
+> erst nachsehen, dann erneut planen.
+>
+> ```bash
+> aws s3api get-bucket-tagging --bucket <bucket>   # kam die Änderung an? (ja)
+> terraform -chdir=infra/envs/staging plan -refresh=false -out=tfplan
+> #   -> "Plan: 2 to add, 1 to change, 0 to destroy" - nur noch Instanz + Assoc
+> terraform -chdir=infra/envs/staging apply tfplan
+> ```
+>
+> Dass das genügt, ist wieder die Eigenschaft von oben: die Instanz hält nichts,
+> was nicht wiederbeschaffbar ist. Ein zweites `apply` stellt sie her, und das
+> anschliessende Deployment bringt die Applikation zurück.
+
 ---
 
 ## Teil 3 – prod aufbauen
+
+prod wird neu gebaut, hat also keine Buckets, die Terraform lesen dürfte, bevor
+es sie anlegt. Damit greift die **dreistufige** Erstanlage aus
+[docs/deployment.md](./deployment.md) Abschnitt 3.1 – hier mit den
+modul-qualifizierten Adressen, die der Umbau mit sich gebracht hat:
 
 ```bash
 cd infra/envs/prod
 cp terraform.tfvars.example terraform.tfvars
 terraform init
-terraform apply
+
+# 1. Erstanlage. Bricht an den beiden Buckets ab - erwartet, kein Fehler
+#    im Sinne von "etwas ist kaputt".
+terraform plan -out=tfplan && terraform apply tfplan
+
+# 2. Die Buckets sind angelegt und im State, Terraform hält sie aber für
+#    kaputt, weil der Read danach verboten ist.
+terraform untaint module.tictactest.aws_s3_bucket.artifacts
+terraform untaint module.tictactest.aws_s3_bucket.frontend
+
+# 3. Der Rest, jetzt ohne den verbotenen Aufruf.
+terraform plan -minimal-refresh -out=tfplan && terraform apply tfplan
+
 ops/sync-github-env.sh prod
 ```
+
+Gemessener Ablauf vom 2026-12-16: Schritt 1 legte 6 von 16 Ressourcen an und
+brach an den Buckets ab, Schritt 3 ergänzte die übrigen 10
+(`Apply complete! Resources: 10 added, 0 changed, 0 destroyed`). Danach meldet
+`terraform plan -minimal-refresh` in **beiden** Umgebungen
+`No changes. Your infrastructure matches the configuration.`
+
+Das Ergebnis, zum Vergleich mit staging:
+
+| | staging | prod |
+| --- | --- | --- |
+| Elastic IP | `100.57.214.23` (aus der Zeit davor übernommen) | `3.222.138.182` (neu) |
+| Instanz | `i-030e11562e545d167` | `i-077a7558e6b713294` |
+| Artefakt-Bucket | `tictactest-artifacts-f07d…` (historisches Präfix) | `tictactest-prod-artifacts-034b…` |
+| Frontend-Bucket | `tictactest-frontend-1dea…` (historisches Präfix) | `tictactest-prod-frontend-0c5b…` |
+| Versionierung Frontend | aus | **an** |
+| `disable_api_termination` | aus | **an** |
+| SSH | möglich, standardmässig zu | im Modul **unmöglich** |
 
 prod startet leer. Das erste Deployment ist ein manuelles – dieselbe Version,
 die auf staging läuft:
@@ -798,6 +905,37 @@ gh workflow run deploy.yaml -f environment=staging -f version=<version>
 | Die prod-Instanz kann nicht versehentlich gelöscht werden | `disable_api_termination = true`, `force_destroy = false` auf beiden Buckets. | `deletion_protection`-Variable |
 | Gelöschte Frontend-Dateien auf prod wiederherstellbar | Versionierung auf dem Frontend-Bucket, nur auf prod. | `frontend_versioning`-Variable |
 | Die Instanzgrösse ist pro Umgebung konfigurierbar | `instance_type` als Variable in beiden `envs/`. | `envs/*/variables.tf` |
+
+### Nachgemessen am 2026-12-16
+
+Nicht „so ist es konfiguriert", sondern „so verhält es sich". Alle Werte direkt
+aus dem Konto abgefragt, nicht aus dem State:
+
+```bash
+aws s3api get-bucket-versioning --bucket <frontend-bucket>
+#   staging -> {}                 (aus)
+#   prod    -> {"Status":"Enabled"}
+
+aws ec2 describe-instance-attribute --instance-id <id> --attribute disableApiTermination
+#   staging -> False
+#   prod    -> True
+
+aws ec2 describe-security-groups --filters "Name=tag:Environment,Values=prod" \
+    --query 'SecurityGroups[].IpPermissions[].{Port:FromPort,Cidr:IpRanges[0].CidrIp}'
+#   prod    -> genau eine Regel: Port 80 aus 0.0.0.0/0. Kein Port 22.
+```
+
+Und der Unterschied, der am ehesten „aus dem Artefakt" kommen könnte, kommt
+nachweislich aus der Konfiguration – dieselbe `app.js` aus demselben Archiv
+liest zwei verschiedene, von Terraform geschriebene `config.js`:
+
+```js
+// s3://tictactest-frontend-1dea…/config.js   (staging)
+environment: 'staging',  showEnvironmentBanner: true
+
+// s3://tictactest-prod-frontend-0c5b…/config.js   (prod)
+environment: 'prod',     showEnvironmentBanner: false
+```
 | `/env` sagt, welche Umgebung man vor sich hat | Neuer nginx-Endpunkt, von der Infrastruktur geschrieben. Schliesst die 🧩-Zeile „Woran erkennt man, in welcher Umgebung man ist?". | `user_data.sh.tftpl` |
 
 ### Die Frage aus dem Auftrag: funktioniert `prevent_destroy` nur für prod?
