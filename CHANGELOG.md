@@ -10,6 +10,8 @@ GitHub-Release-Notes übernommen – er muss **vor** dem Taggen aktualisiert sei
 
 ## Unreleased
 
+## 1.3.0 - 2026-12-16
+
 ### Added
 
 - **Zwei Cloud-Umgebungen aus einer Beschreibung.** Die Infrastruktur liegt als
