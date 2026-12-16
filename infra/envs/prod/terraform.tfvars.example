@@ -1,0 +1,13 @@
+# Copy to terraform.tfvars and adjust. terraform.tfvars is gitignored:
+# it is machine- and account-specific.
+#
+# prod has deliberately few knobs. SSH cannot be opened here at all - the
+# module refuses to plan if you try (modules/tictactest/variables.tf).
+
+aws_region = "us-east-1"
+
+# Same type as staging. Change it only with a measurement behind the change.
+instance_type = "t3.micro"
+
+# Simultaneous games. Raise once load justifies it - see docs/webkonsole.md.
+ttyd_max_clients = 10

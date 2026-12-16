@@ -1,0 +1,86 @@
+name: Show environment configuration
+
+# Auftrag 324-2, Teil 4: show that a job with `environment: staging` sees
+# different values than the same job with `environment: prod`.
+#
+# It is also genuinely useful afterwards: when a deployment fails because a
+# variable is empty or points at the wrong box, this is the two-second way to
+# look at what an environment actually holds, without starting a deployment.
+#
+# It deploys nothing, needs no AWS credentials and touches nothing.
+#
+# VARIABLES ONLY. No step here may print a secret - not even to prove that it
+# exists. GitHub masks secrets in logs, but a transformed value (base64,
+# reversed, split) slips through the mask, and "just this once to debug it" is
+# exactly how credentials end up in a public log. `gh secret list` shows the
+# NAMES of an environment's secrets if you need to check they are set.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to inspect'
+        required: true
+        type: choice
+        options: [staging, prod]
+
+permissions: {}
+
+jobs:
+  show:
+    name: ${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    # This one line is the entire difference between the two runs. Everything
+    # below is identical - which is the point being demonstrated: the same job
+    # definition serves both environments because the variables carry the same
+    # names in both.
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Print the variables of this environment
+        env:
+          SELECTED: ${{ inputs.environment }}
+          ENVIRONMENT: ${{ vars.ENVIRONMENT }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          INSTANCE_ID: ${{ vars.INSTANCE_ID }}
+          ARTIFACTS_BUCKET: ${{ vars.ARTIFACTS_BUCKET }}
+          FRONTEND_BUCKET: ${{ vars.FRONTEND_BUCKET }}
+          CONSOLE_URL: ${{ vars.CONSOLE_URL }}
+          VERSION_URL: ${{ vars.VERSION_URL }}
+          ENV_URL: ${{ vars.ENV_URL }}
+          PLAY_URL: ${{ vars.PLAY_URL }}
+        run: |
+          {
+            echo "### GitHub Environment \`$SELECTED\`"
+            echo ""
+            echo "| Variable | Wert |"
+            echo "| --- | --- |"
+            for v in ENVIRONMENT AWS_REGION INSTANCE_ID ARTIFACTS_BUCKET \
+                     FRONTEND_BUCKET CONSOLE_URL VERSION_URL ENV_URL PLAY_URL; do
+              echo "| \`$v\` | \`${!v:-(nicht gesetzt)}\` |"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Ask the environment what it is running
+        env:
+          SELECTED: ${{ inputs.environment }}
+          ENV_URL: ${{ vars.ENV_URL }}
+          VERSION_URL: ${{ vars.VERSION_URL }}
+        run: |
+          if [ -z "$ENV_URL" ]; then
+            echo "no ENV_URL - run ops/sync-github-env.sh $SELECTED first" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          says=$(curl -sS --max-time 10 "$ENV_URL" 2>/dev/null | tr -d '[:space:]')
+          runs=$(curl -sS --max-time 10 "$VERSION_URL" 2>/dev/null | tr -d '[:space:]')
+          {
+            echo ""
+            echo "| Live abgefragt | Wert |"
+            echo "| --- | --- |"
+            echo "| \`/env\` | \`${says:-nicht erreichbar}\` |"
+            echo "| \`/version\` | \`${runs:-nicht erreichbar}\` |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # The variables of an environment must describe THAT environment.
+          if [ -n "$says" ] && [ "$says" != "$SELECTED" ]; then
+            echo "::error::Environment '$SELECTED' points at a box that calls itself '$says'"
+            exit 1
+          fi
